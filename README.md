@@ -52,6 +52,7 @@ Fertig! Danach können Backups und Updates jederzeit interaktiv per Menü oder a
 - **automatische WordPress-Erkennung & Konfigurations-Import**:
   - durchsucht Verzeichnisse (z.B. `..` oder Unterordner) automatisch nach WordPress-Installationen
   - liest Datenbankzugangsdaten (DB_NAME, DB_USER, DB_PASSWORD, DB_HOST) direkt aus der `wp-config.php` aus
+  - nutzt dafür ein echtes PHP-CLI, das automatisch gesucht wird (auch unter Hoster-Pfaden wie `/opt/RZphp83/bin/php-cli` bei Strato, wo `php` selbst die CGI-Variante ist); ohne PHP-CLI greift ein `sed`-Ersatzweg. Vorgabe per `BACKUP_PHP_BIN=/pfad/zu/php`, Abschalten per `BACKUP_PHP_BIN=none`
   - schlägt Projektnamen / Basisdateinamen anhand von Domain (`WP_HOME`/`WP_SITEURL`) oder Ordnernamen vor
   - richtet auf Wunsch automatisch empfohlene WordPress-Ausschlussregeln (Cache, Backups, .git) ein
 - **Selbstprüfung direkt nach dem Backup (`verify_backup`)**:
@@ -366,7 +367,7 @@ aktualisiert werden.
 
 ```
 ./test_retention_suite.sh     # Aufbewahrung (19 Tests, benötigt weder Datenbank noch Netzwerk)
-./test_backup_suite.sh        # Backup, Restore, Selbstprüfung, Sperren, SFTP/rsync, Self-Update (37 Tests)
+./test_backup_suite.sh        # Backup, Restore, Selbstprüfung, Sperren, SFTP/rsync, Self-Update, wp-config (42 Tests)
 ```
 
 `test_backup_suite.sh` legt eine eigene Testdatenbank `backuptest_<pid>` an, sichert sie mit jedem

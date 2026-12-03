@@ -7,6 +7,24 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [2.4.1] - 2026-12-03
+
+### Behoben
+- **`wp-config.php` wurde gefunden, aber nicht ausgelesen (z. B. Strato):** Ist `php` auf der Shell die CGI-/FastCGI-Variante, kennt es `php -r` nicht und gibt stattdessen eine Fehlermeldung aus. Diese Ausgabe galt bisher als gültige Antwort – das Ergebnis war „Erfolg“ mit leeren Zugangsdaten, und der `sed`-Ersatzweg wurde übersprungen.
+  - Neue Erkennung eines nutzbaren PHP-CLI (`find_php_cli()`, `php_binary_is_cli()`): geprüft wird, ob `php -r` wirklich funktioniert. Nach `php`/`php-cli` im Suchpfad werden übliche Sonderpfade der Hoster durchsucht (u. a. `/opt/RZphp*/bin/php-cli` bei Strato, Plesk, CloudLinux, cPanel, Homebrew, MAMP), bei mehreren Versionen die höchste. Mit `BACKUP_PHP_BIN=/pfad/zu/php` lässt sich das Binary vorgeben, `BACKUP_PHP_BIN=none` schaltet PHP ab.
+  - Alle PHP-Aufrufe des Skripts laufen über `php_cli()` – damit funktionieren auf solchen Servern auch der PHP-Datenbank-Dumper und die PHP-gestützte Datenbankprüfung.
+  - Die Antwort des PHP-Parsers wird nur noch akzeptiert, wenn sie mit einer Kennung (`WPCFG_OK`) beginnt. Findet PHP keinen `DB_NAME`, wird zusätzlich der `sed`-Weg versucht.
+  - Konnten keine Zugangsdaten gelesen werden, nennen die Assistenten jetzt den Grund (Werte per `getenv`/`$_ENV` gesetzt, Datei bindet eine andere Konfiguration ein, zusammengesetzter Ausdruck).
+- Gemischte Zeilenenden (CRLF/LF) in der `wp-config.php` waren und sind unproblematisch; dafür gibt es jetzt einen Test.
+
+### Hinzugefügt
+- `test_backup_suite.sh`: 5 weitere Tests (jetzt 42) für das Auslesen der `wp-config.php` und die PHP-CLI-Erkennung, darunter der Fall „`php` ist die CGI-Variante“.
+
+### Bekannt
+- `update_wp.sh` ruft `php` weiterhin direkt auf und ist auf Servern mit CGI-`php` im Suchpfad noch nicht angepasst.
+
+---
+
 ## [2.4.0] - 2026-12-03
 
 ### Hinzugefügt

@@ -27,12 +27,12 @@ fi
 before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
-# (Tag v2.4.0 <-> SCRIPT_VERSION='2.4.0'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='2.4.0'
+# (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
+SCRIPT_VERSION='2.4.1'
 
 ###
 # BackupScript zum Backup von Websites
-# Version: 2.4.0 (maßgeblich ist SCRIPT_VERSION weiter unten)
+# Version: 2.4.1 (maßgeblich ist SCRIPT_VERSION weiter unten)
 #
 # - Dateien einer Website
 # - - optional können Dateien ausgeschlossen werden (SOURCE_FILES_DIR_IGNORE)
@@ -2179,6 +2179,134 @@ function extract_wp_constant_sed() {
     echo "$val"
 }
 
+# Prüft, ob ein PHP-Binary ein echtes Kommandozeilen-PHP (CLI) ist.
+# Auf manchen Hostern (z. B. Strato) ist "php" die CGI-/FastCGI-Variante: Sie kennt "php -r" nicht und gibt
+# stattdessen eine Fehlermeldung oder HTTP-Kopfzeilen aus. Deshalb wird die Ausgabe exakt geprüft.
+function php_binary_is_cli() {
+    local bin="$1"
+    [ -n "$bin" ] || return 1
+    local probe=""
+    probe="$("$bin" -r 'echo "CLI_OK";' 2>/dev/null)" || return 1
+    [ "$probe" = "CLI_OK" ]
+}
+
+# Sucht ein nutzbares PHP-CLI. Rückgabe via globale Variable PHP_CLI_BIN (leer = keines gefunden).
+# Reihenfolge: BACKUP_PHP_BIN (Umgebungsvariable; "none" schaltet PHP ab), php, php-cli, danach übliche
+# Sonderpfade der Hoster (bei mehreren Versionen die höchste).
+PHP_CLI_BIN=""
+PHP_CLI_SEARCHED="false"
+function find_php_cli() {
+    if [ "$PHP_CLI_SEARCHED" = "true" ]; then
+        [ -n "$PHP_CLI_BIN" ]
+        return $?
+    fi
+    PHP_CLI_SEARCHED="true"
+    PHP_CLI_BIN=""
+
+    if [ "${BACKUP_PHP_BIN:-}" = "none" ]; then
+        return 1
+    fi
+    if [ -n "${BACKUP_PHP_BIN:-}" ]; then
+        if php_binary_is_cli "$BACKUP_PHP_BIN"; then
+            PHP_CLI_BIN="$BACKUP_PHP_BIN"
+            return 0
+        fi
+        echo "Warnung: BACKUP_PHP_BIN='$BACKUP_PHP_BIN' ist kein nutzbares PHP-CLI - es wird automatisch gesucht." >&2
+    fi
+
+    local cand
+    for cand in php php-cli; do
+        if command -v "$cand" >/dev/null 2>&1 && php_binary_is_cli "$(command -v "$cand")"; then
+            PHP_CLI_BIN="$(command -v "$cand")"
+            return 0
+        fi
+    done
+
+    # Versionierte Sonderpfade: höchste Versionsnummer zuerst (Strato: /opt/RZphp83/bin/php-cli usw.)
+    local best_bin=""
+    local best_num=-1
+    for cand in /opt/RZphp*/bin/php-cli /opt/plesk/php/*/bin/php /opt/alt/php*/usr/bin/php /opt/cpanel/ea-php*/root/usr/bin/php /usr/bin/php[0-9]* /usr/local/bin/php[0-9]* /usr/local/php*/bin/php; do
+        [ -x "$cand" ] || continue
+        local digits="${cand//[^0-9]/}"
+        [ -n "$digits" ] || digits="0"
+        # "5" -> 50, "56" -> 56, "83" -> 83, "8.3" -> 83, "8.3.1" (zu lang) -> auf zwei Stellen kürzen
+        digits="${digits:0:2}"
+        [ "${#digits}" -eq 1 ] && digits="${digits}0"
+        local num=$((10#$digits))
+        if [ "$num" -gt "$best_num" ] && php_binary_is_cli "$cand"; then
+            best_num="$num"
+            best_bin="$cand"
+        fi
+    done
+    if [ -n "$best_bin" ]; then
+        PHP_CLI_BIN="$best_bin"
+        return 0
+    fi
+
+    for cand in /usr/bin/php-cli /usr/local/bin/php-cli /usr/bin/php /usr/local/bin/php /opt/homebrew/bin/php /Applications/MAMP/bin/php/php*/bin/php; do
+        if [ -x "$cand" ] && php_binary_is_cli "$cand"; then
+            PHP_CLI_BIN="$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Führt PHP-Code mit dem gefundenen PHP-CLI aus (Ersatz für den direkten Aufruf von "php").
+# Rückgabewert 127, wenn kein nutzbares PHP-CLI vorhanden ist.
+function php_cli() {
+    find_php_cli || return 127
+    "$PHP_CLI_BIN" "$@"
+}
+
+# Liest die WordPress-Konstanten per sed aus (Ersatzweg ohne PHP). Füllt nur Werte, die noch leer bzw. Standard sind.
+function parse_wp_config_file_sed() {
+    local wp_config_file="$1"
+    local val=""
+
+    [ -n "$WP_PARSED_DB_NAME" ] || WP_PARSED_DB_NAME="$(extract_wp_constant_sed "$wp_config_file" DB_NAME)"
+    [ -n "$WP_PARSED_DB_USER" ] || WP_PARSED_DB_USER="$(extract_wp_constant_sed "$wp_config_file" DB_USER)"
+    [ -n "$WP_PARSED_DB_PASSWORD" ] || WP_PARSED_DB_PASSWORD="$(extract_wp_constant_sed "$wp_config_file" DB_PASSWORD)"
+    val="$(extract_wp_constant_sed "$wp_config_file" DB_HOST)"
+    [ -n "$val" ] && WP_PARSED_DB_HOST="$val"
+    WP_PARSED_DB_HOST="${WP_PARSED_DB_HOST:-localhost}"
+    [ -n "$WP_PARSED_SITEURL" ] || WP_PARSED_SITEURL="$(extract_wp_constant_sed "$wp_config_file" WP_SITEURL)"
+    [ -n "$WP_PARSED_HOME" ] || WP_PARSED_HOME="$(extract_wp_constant_sed "$wp_config_file" WP_HOME)"
+
+    local parsed_prefix
+    parsed_prefix=$(tr -d '\r' < "$wp_config_file" 2>/dev/null | sed -n 's/^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*'\''\([^'\'']*\)'\''[[:space:]]*;.*/\1/p' | head -n 1)
+    if [ -z "$parsed_prefix" ]; then
+        parsed_prefix=$(tr -d '\r' < "$wp_config_file" 2>/dev/null | sed -n 's/^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*;.*/\1/p' | head -n 1)
+    fi
+    [ -n "$parsed_prefix" ] && WP_PARSED_PREFIX="$parsed_prefix"
+    WP_PARSED_PREFIX="${WP_PARSED_PREFIX:-wp_}"
+
+    val="$(extract_wp_constant_sed "$wp_config_file" WP_DEBUG)"
+    [ -n "$val" ] && WP_PARSED_DEBUG="$val"
+    val="$(extract_wp_constant_sed "$wp_config_file" WP_DEBUG_LOG)"
+    [ -n "$val" ] && WP_PARSED_DEBUG_LOG="$val"
+    val="$(extract_wp_constant_sed "$wp_config_file" WP_DEBUG_DISPLAY)"
+    [ -n "$val" ] && WP_PARSED_DEBUG_DISPLAY="$val"
+    val="$(extract_wp_constant_sed "$wp_config_file" SCRIPT_DEBUG)"
+    [ -n "$val" ] && WP_PARSED_SCRIPT_DEBUG="$val"
+    return 0
+}
+
+# Gibt einen Hinweis aus, wenn aus einer wp-config.php keine Datenbank-Zugangsdaten gelesen werden konnten
+function print_wp_config_parse_hint() {
+    local wp_config_file="$1"
+    [ -z "$WP_PARSED_DB_NAME" ] || return 0
+    echo "Hinweis: Aus '$wp_config_file' konnten keine Datenbank-Zugangsdaten gelesen werden (Auswertung: ${WP_PARSED_METHOD:-keine})."
+    if grep -Eq "define[[:space:]]*\([[:space:]]*['\"]DB_NAME['\"][[:space:]]*,[[:space:]]*(getenv|env|\\\$_ENV|\\\$_SERVER)" "$wp_config_file" 2>/dev/null; then
+        echo "         Die Werte werden dort zur Laufzeit gesetzt (getenv/\$_ENV/\$_SERVER) und stehen nicht in der Datei."
+    elif ! grep -q "DB_NAME" "$wp_config_file" 2>/dev/null; then
+        echo "         Die Datei enthält kein DB_NAME - vermutlich bindet sie eine andere Konfigurationsdatei ein (require/include)."
+    else
+        echo "         DB_NAME ist dort nicht als einfacher Text hinterlegt (z. B. zusammengesetzter Ausdruck)."
+    fi
+    echo "         Bitte die Zugangsdaten von Hand eingeben."
+}
+
 # Liest Datenbank-, Website- und Debug-Parameter aus einer wp-config.php aus
 function parse_wp_config_file() {
     local wp_config_file="$1"
@@ -2199,11 +2327,13 @@ function parse_wp_config_file() {
     WP_PARSED_DEBUG_LOG="false"
     WP_PARSED_DEBUG_DISPLAY="false"
     WP_PARSED_SCRIPT_DEBUG="false"
+    WP_PARSED_METHOD=""
 
-    # Bevorzugt: PHP Token-Parsing (für 100% PHP-Syntax- und String-Kompatibilität)
-    if command -v php >/dev/null 2>&1; then
+    # Bevorzugt: PHP Token-Parsing (für 100% PHP-Syntax- und String-Kompatibilität).
+    # Voraussetzung ist ein echtes PHP-CLI (nicht die CGI-Variante, siehe find_php_cli).
+    if find_php_cli; then
         local parsed_output
-        parsed_output=$(php -r '
+        parsed_output=$(php_cli -r '
         if (!function_exists("token_get_all")) exit(2);
         $file = $argv[1];
         $content = @file_get_contents($file);
@@ -2307,13 +2437,20 @@ function parse_wp_config_file() {
                 }
             }
         }
+        // Kennung in der ersten Zeile: Nur damit gilt die Ausgabe als gültig (und nicht z. B. eine
+        // Fehlermeldung oder HTTP-Kopfzeilen eines ungeeigneten PHP-Binarys)
+        echo "WPCFG_OK\n";
         foreach ($data as $k => $v) {
             echo $k . "\t" . rawurlencode((string)$v) . "\n";
         }
         ' "$wp_config_file" 2>/dev/null)
 
-        if [ -n "$parsed_output" ]; then
+        local parsed_first_line=""
+        IFS= read -r parsed_first_line <<< "$parsed_output" || true
+        if [ "$parsed_first_line" = "WPCFG_OK" ]; then
+            WP_PARSED_METHOD="php"
             while IFS=$'\t' read -r k enc_v; do
+                [ "$k" = "WPCFG_OK" ] && continue
                 local v=""
                 if [ -n "$enc_v" ]; then
                     printf -v v '%b' "${enc_v//%/\\x}"
@@ -2332,28 +2469,19 @@ function parse_wp_config_file() {
                     SCRIPT_DEBUG) WP_PARSED_SCRIPT_DEBUG="$v" ;;
                 esac
             done <<< "$parsed_output"
+            # Hat PHP den Datenbanknamen nicht gefunden, zusätzlich den sed-Weg versuchen
+            if [ -z "$WP_PARSED_DB_NAME" ]; then
+                parse_wp_config_file_sed "$wp_config_file"
+                [ -n "$WP_PARSED_DB_NAME" ] && WP_PARSED_METHOD="php+sed"
+            fi
             return 0
         fi
     fi
 
-    # Fallback: sed / regex
-    WP_PARSED_DB_NAME="$(extract_wp_constant_sed "$wp_config_file" DB_NAME)"
-    WP_PARSED_DB_USER="$(extract_wp_constant_sed "$wp_config_file" DB_USER)"
-    WP_PARSED_DB_PASSWORD="$(extract_wp_constant_sed "$wp_config_file" DB_PASSWORD)"
-    WP_PARSED_DB_HOST="$(extract_wp_constant_sed "$wp_config_file" DB_HOST)"
-    WP_PARSED_DB_HOST="${WP_PARSED_DB_HOST:-localhost}"
-    WP_PARSED_SITEURL="$(extract_wp_constant_sed "$wp_config_file" WP_SITEURL)"
-    WP_PARSED_HOME="$(extract_wp_constant_sed "$wp_config_file" WP_HOME)"
-    local parsed_prefix
-    parsed_prefix=$(tr -d '\r' < "$wp_config_file" 2>/dev/null | sed -n 's/^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*'\''\([^'\'']*\)'\''[[:space:]]*;.*/\1/p' | head -n 1)
-    if [ -z "$parsed_prefix" ]; then
-        parsed_prefix=$(tr -d '\r' < "$wp_config_file" 2>/dev/null | sed -n 's/^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*;.*/\1/p' | head -n 1)
-    fi
-    WP_PARSED_PREFIX="${parsed_prefix:-wp_}"
-    WP_PARSED_DEBUG="$(extract_wp_constant_sed "$wp_config_file" WP_DEBUG)"
-    WP_PARSED_DEBUG_LOG="$(extract_wp_constant_sed "$wp_config_file" WP_DEBUG_LOG)"
-    WP_PARSED_DEBUG_DISPLAY="$(extract_wp_constant_sed "$wp_config_file" WP_DEBUG_DISPLAY)"
-    WP_PARSED_SCRIPT_DEBUG="$(extract_wp_constant_sed "$wp_config_file" SCRIPT_DEBUG)"
+    # Ersatzweg: sed / regex (kein nutzbares PHP-CLI oder keine gültige Antwort)
+    WP_PARSED_METHOD="sed"
+    parse_wp_config_file_sed "$wp_config_file"
+    return 0
 }
 
 # Sucht portabel (ohne /dev/fd und ohne GNU/BSD-find-Erweiterungen wie -maxdepth/-print0)
@@ -2699,6 +2827,7 @@ function scan_and_setup_wordpress_sites() {
         suggested_names+=("$cur_suggested_name")
         echo "  [$idx] Pfad: $cur_site_dir"
         echo "      Projektname-Vorschlag: '$cur_suggested_name' | DB: '${WP_PARSED_DB_NAME:-keine}' (${WP_PARSED_DB_HOST:-localhost})"
+        [ -n "$WP_PARSED_DB_NAME" ] || print_wp_config_parse_hint "$cfg" | sed 's/^/      /'
         idx=$((idx + 1))
     done
     echo "--------------------------------------------------"
@@ -3037,6 +3166,7 @@ function run_setup_assistant() {
                 echo "WordPress-Konfiguration (wp-config.php) in '$found_wp_config' erkannt!"
                 parse_wp_config_file "$found_wp_config"
                 echo "Ausgelesene Datenbank: Name='${WP_PARSED_DB_NAME:-keine}', Host='${WP_PARSED_DB_HOST:-localhost}', User='${WP_PARSED_DB_USER:-keiner}'"
+                print_wp_config_parse_hint "$found_wp_config"
 
                 if [ -n "$WP_PARSED_DB_NAME" ]; then
                     read -rp "Ausgelesene WordPress-Datenbankzugangsdaten übernehmen? (J/n) [J]: " use_wp_db
@@ -3888,7 +4018,7 @@ function run_pre_backup_checks() {
                 tbl_count=$(MYSQL_PWD="$cur_p" mysql "${DB_CONN_ARGS[@]}" -u"$cur_u" "$cur_n" --connect-timeout=3 -s -N -e "SELECT count(*) FROM information_schema.tables WHERE table_schema = '$cur_n';" 2>/dev/null)
                 mysql_ping_status=$?
             elif php_mysql_available; then
-                tbl_count=$(MYSQL_PWD="$cur_p" PHP_CHK_HOST="$cur_h_clean" PHP_CHK_PORT="$cur_port_num" PHP_CHK_SOCKET="$cur_socket" PHP_CHK_USER="$cur_u" PHP_CHK_DB="$cur_n" php -r '
+                tbl_count=$(MYSQL_PWD="$cur_p" PHP_CHK_HOST="$cur_h_clean" PHP_CHK_PORT="$cur_port_num" PHP_CHK_SOCKET="$cur_socket" PHP_CHK_USER="$cur_u" PHP_CHK_DB="$cur_n" php_cli -r '
                     $h=getenv("PHP_CHK_HOST"); $p=(int)getenv("PHP_CHK_PORT"); $u=getenv("PHP_CHK_USER"); $pw=getenv("MYSQL_PWD"); $d=getenv("PHP_CHK_DB");
                     $sock=(string)getenv("PHP_CHK_SOCKET");
                     if (extension_loaded("mysqli")) {
@@ -4506,8 +4636,8 @@ function verify_backup() {
 
 # Prüft, ob PHP CLI mit MySQL-Unterstützung (mysqli oder pdo_mysql) verfügbar ist
 function php_mysql_available() {
-    command -v php >/dev/null 2>&1 || return 1
-    php -r 'exit((extension_loaded("mysqli") || extension_loaded("pdo_mysql")) ? 0 : 1);' >/dev/null 2>&1
+    find_php_cli || return 1
+    php_cli -r 'exit((extension_loaded("mysqli") || extension_loaded("pdo_mysql")) ? 0 : 1);' >/dev/null 2>&1
 }
 
 # Sucht nach einem verfügbaren mysqldump- oder mariadb-dump-Binary (inkl. gängiger Sonderpfade)
@@ -4576,7 +4706,7 @@ function backup_db_via_php() {
     PHP_DUMP_USER="$db_user" \
     PHP_DUMP_DB="$db_name" \
     PHP_DUMP_OUT="$sql_file" \
-    php -r '
+    php_cli -r '
         $host = getenv("PHP_DUMP_HOST");
         $port = (int)(getenv("PHP_DUMP_PORT") ?: 3306);
         $user = getenv("PHP_DUMP_USER");

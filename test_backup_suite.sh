@@ -139,9 +139,11 @@ run_test() {
         echo "OK"
         PASS_COUNT=$((PASS_COUNT + 1))
     elif [ "$rc" -eq 77 ]; then
-        echo "ÜBERSPRUNGEN (${out##*$'\n'})"
+        local skip_reason
+        skip_reason="$(printf '%s\n' "$out" | tail -n 1)"
+        echo "ÜBERSPRUNGEN ($skip_reason)"
         SKIP_COUNT=$((SKIP_COUNT + 1))
-        SKIPPED_TESTS+=("$fn: ${out##*$'\n'}")
+        SKIPPED_TESTS+=("$fn: $skip_reason")
     else
         echo "FEHLGESCHLAGEN"
         printf '%s\n' "$out" | tail -n 25 | sed 's/^/      /'
@@ -468,7 +470,8 @@ t_php_code_intakt() {
         # shellcheck source=/dev/null
         source ./backup_full_db_files_zip.sh --source-only >/dev/null 2>&1
         PHP_CAPTURE_N=0
-        php() {
+        find_php_cli() { return 0; }
+        php_cli() {
             if [ "${1:-}" = "-r" ]; then
                 PHP_CAPTURE_N=$((PHP_CAPTURE_N + 1))
                 printf '<?php\n%s\n' "$2" > "$captured/code_$PHP_CAPTURE_N.php"
@@ -1602,6 +1605,195 @@ t_self_update_schutzbedingungen() {
 }
 
 # ===========================================================================
+# Teil H: wp-config.php auslesen und PHP-CLI-Erkennung
+# ===========================================================================
+
+# Schreibt eine wp-config.php wie vom WordPress-Installer: bearbeitete Zeilen enden auf CRLF, der Rest auf LF
+make_wp_config() {
+    local file="$1"
+    {
+        printf '<?php\n'
+        printf "define('RSSSL_KEY', 'abc');\n"
+        printf '/**\n * Grundeinstellungen für WordPress – „Kommentar“ mit Umlauten\n */\n'
+        printf "define( 'DB_NAME', 'dbs1234567' );\r\n"
+        printf '\n'
+        printf "define( 'DB_USER', 'dbu7654321' );\r\n"
+        printf "define( 'DB_PASSWORD', 'ge\$heim-Pa\$\$_W0rt!' );\r\n"
+        printf "define( 'DB_HOST', 'rdbms.example.test' );\r\n"
+        printf "define( 'DB_CHARSET', 'utf8mb4' );\r\n"
+        printf "define( 'AUTH_KEY',         'W&pm*!4 !nY+c*oCYY:..og GX' );\r\n"
+        printf "\$table_prefix = 'wpx_';\r\n"
+        printf "define( 'WP_DEBUG', false );\n"
+        printf "if ( ! defined( 'ABSPATH' ) ) {\n\tdefine( 'ABSPATH', __DIR__ . '/' );\n}\n"
+        printf "require_once ABSPATH . 'wp-settings.php';\n"
+    } > "$file"
+}
+
+# Gibt die ausgelesenen Werte in einer Zeile aus (Passwort nur als Vergleichsergebnis)
+wp_parse_result() {
+    local pw="falsch"
+    [ "$WP_PARSED_DB_PASSWORD" = 'ge$heim-Pa$$_W0rt!' ] && pw="ok"
+    echo "$WP_PARSED_METHOD|$WP_PARSED_DB_NAME|$WP_PARSED_DB_USER|$WP_PARSED_DB_HOST|$WP_PARSED_PREFIX|$WP_PARSED_DEBUG|pw=$pw"
+}
+
+# Attrappe eines CGI-PHP wie bei Strato: kennt -r nicht und schreibt die Fehlermeldung auf die Standardausgabe
+make_fake_cgi_php() {
+    local bindir="$1"
+    mkdir -p "$bindir"
+    {
+        echo '#!/bin/bash'
+        echo 'if [ "$1" = "-v" ]; then echo "PHP 8.3.37 (cgi-fcgi) (built: Nov 19 2026)"; exit 0; fi'
+        echo 'echo "Error in argument 1, char 2: option not found r"'
+        echo 'echo "Usage: php83 [-q] [-h] [-s] [-v] [-i] [-f <file>]"'
+        echo 'exit 1'
+    } > "$bindir/php"
+    chmod +x "$bindir/php"
+}
+
+t_wp_config_ohne_php() {
+    local dir
+    dir="$(new_workdir wpcfg_sed)"
+    make_wp_config "$dir/wp-config.php"
+    local got
+    got="$(
+        set +u
+        export BACKUP_PHP_BIN="none"
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        parse_wp_config_file "$dir/wp-config.php"
+        wp_parse_result
+    )"
+    [ "$got" = "sed|dbs1234567|dbu7654321|rdbms.example.test|wpx_|false|pw=ok" ] || fail "Ohne PHP (sed-Weg): '$got'"
+}
+
+t_wp_config_mit_php() {
+    local dir
+    dir="$(new_workdir wpcfg_php)"
+    make_wp_config "$dir/wp-config.php"
+    local got
+    got="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        find_php_cli || { echo "KEIN_PHP"; exit 0; }
+        parse_wp_config_file "$dir/wp-config.php"
+        wp_parse_result
+    )"
+    [ "$got" != "KEIN_PHP" ] || { skip "kein PHP-CLI gefunden"; return $?; }
+    [ "$got" = "php|dbs1234567|dbu7654321|rdbms.example.test|wpx_|false|pw=ok" ] || fail "Mit PHP-CLI: '$got'"
+}
+
+# Der Fall Strato: "php" im Suchpfad ist die CGI-Variante. Früher: "Erfolg" mit leeren Werten.
+t_wp_config_mit_cgi_php() {
+    local dir
+    dir="$(new_workdir wpcfg_cgi)"
+    make_wp_config "$dir/wp-config.php"
+    make_fake_cgi_php "$dir/fakebin"
+    local got
+    got="$(
+        set +u
+        PATH="$dir/fakebin:$PATH"
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        if php_binary_is_cli "$dir/fakebin/php"; then echo "CGI_ALS_CLI_ERKANNT"; exit 0; fi
+        find_php_cli
+        [ "$PHP_CLI_BIN" != "$dir/fakebin/php" ] || { echo "CGI_GEWAEHLT"; exit 0; }
+        parse_wp_config_file "$dir/wp-config.php"
+        wp_parse_result
+    )"
+    case "$got" in
+        "php|dbs1234567|dbu7654321|rdbms.example.test|wpx_|false|pw=ok") ;;   # anderes, echtes PHP-CLI gefunden
+        "sed|dbs1234567|dbu7654321|rdbms.example.test|wpx_|false|pw=ok") ;;   # kein PHP-CLI -> sed-Weg
+        *) fail "Mit CGI-PHP im Suchpfad: '$got'"; return 1 ;;
+    esac
+
+    # Selbst wenn ein ungeeignetes PHP als CLI durchginge: Antwort ohne Kennung wird verworfen
+    got="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        find_php_cli() { return 0; }
+        php_cli() { printf 'X-Powered-By: PHP/8.3\nContent-type: text/html\n\nParse error: syntax error\n'; return 0; }
+        parse_wp_config_file "$dir/wp-config.php"
+        wp_parse_result
+    )"
+    [ "$got" = "sed|dbs1234567|dbu7654321|rdbms.example.test|wpx_|false|pw=ok" ] || fail "Ungültige PHP-Antwort wurde nicht verworfen: '$got'"
+}
+
+t_php_cli_erkennung() {
+    local dir
+    dir="$(new_workdir php_cli)"
+    make_fake_cgi_php "$dir/cgi"
+    mkdir -p "$dir/good"
+    {
+        echo '#!/bin/bash'
+        echo 'if [ "$1" = "-r" ]; then case "$2" in *CLI_OK*) printf "CLI_OK"; exit 0 ;; esac; fi'
+        echo 'exit 0'
+    } > "$dir/good/php-ok"
+    chmod +x "$dir/good/php-ok"
+    local got
+    got="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        php_binary_is_cli "$dir/cgi/php" && echo "cgi=ja" || echo "cgi=nein"
+        php_binary_is_cli "$dir/good/php-ok" && echo "ok=ja" || echo "ok=nein"
+        php_binary_is_cli "$dir/gibt/es/nicht" && echo "fehlt=ja" || echo "fehlt=nein"
+        php_binary_is_cli "" && echo "leer=ja" || echo "leer=nein"
+    )"
+    [ "$(echo "$got" | tr '\n' ' ')" = "cgi=nein ok=ja fehlt=nein leer=nein " ] || { fail "php_binary_is_cli: $(echo "$got" | tr '\n' ' ')"; return 1; }
+
+    # BACKUP_PHP_BIN hat Vorrang, "none" schaltet PHP ab
+    got="$(
+        set +u
+        export BACKUP_PHP_BIN="$dir/good/php-ok"
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        find_php_cli; echo "$?|$PHP_CLI_BIN"
+    )"
+    [ "$got" = "0|$dir/good/php-ok" ] || { fail "BACKUP_PHP_BIN wird nicht verwendet: '$got'"; return 1; }
+    got="$(
+        set +u
+        export BACKUP_PHP_BIN="none"
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        find_php_cli; echo "$?|$PHP_CLI_BIN"
+        php_mysql_available; echo "mysql=$?"
+    )"
+    [ "$(echo "$got" | tr '\n' ' ')" = "1| mysql=1 " ] || fail "BACKUP_PHP_BIN=none: '$(echo "$got" | tr '\n' ' ')'"
+}
+
+t_wp_config_nicht_lesbare_werte() {
+    local dir
+    dir="$(new_workdir wpcfg_dyn)"
+    printf "<?php\ndefine( 'DB_NAME', getenv('WP_TEST_UNGESETZT_%s') );\ndefine( 'DB_USER', \$_ENV['X'] );\n\$table_prefix = 'wp_';\n" "$$" > "$dir/wp-config.php"
+    printf "<?php\nrequire __DIR__ . '/../geheim/config.php';\n" > "$dir/wp-config-huelle.php"
+    local got
+    got="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        parse_wp_config_file "$dir/wp-config.php"; echo "rc=$? name=[$WP_PARSED_DB_NAME]"
+        print_wp_config_parse_hint "$dir/wp-config.php"
+        parse_wp_config_file "$dir/wp-config-huelle.php"; echo "rc=$? name=[$WP_PARSED_DB_NAME]"
+        print_wp_config_parse_hint "$dir/wp-config-huelle.php"
+    )"
+    [[ "$got" == *"rc=0 name=[]"* ]] || { fail "Dynamische Werte: unerwartetes Ergebnis: $got"; return 1; }
+    [[ "$got" == *"zur Laufzeit gesetzt"* ]] || { echo "$got"; fail "Hinweis auf getenv/\$_ENV fehlt"; return 1; }
+    [[ "$got" == *"bindet sie eine andere Konfigurationsdatei ein"* ]] || { echo "$got"; fail "Hinweis auf require/include fehlt"; return 1; }
+    # Bei lesbaren Werten erscheint kein Hinweis
+    make_wp_config "$dir/ok.php"
+    got="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        parse_wp_config_file "$dir/ok.php"
+        print_wp_config_parse_hint "$dir/ok.php"
+    )"
+    [ -z "$got" ] || fail "Hinweis erscheint, obwohl die Werte lesbar sind: $got"
+}
+
+# ===========================================================================
 # Ausführung
 # ===========================================================================
 
@@ -1655,6 +1847,13 @@ run_test "--version und --check-update" t_update_pruefen
 run_test "--self-update installiert neue Version, --self-update-rollback stellt alte wieder her" t_self_update_und_rollback
 run_test "Defekte Downloads werden abgelehnt, nichts wird verändert" t_self_update_lehnt_defekte_downloads_ab
 run_test "Kein Update ohne Bestätigung, im Git-Ordner, bei laufendem Backup, ohne Quelle" t_self_update_schutzbedingungen
+
+echo "--- Teil H: wp-config.php und PHP-CLI ---"
+run_test "wp-config.php ohne PHP auslesen (sed-Weg, gemischte Zeilenenden)" t_wp_config_ohne_php
+run_test "wp-config.php mit PHP-CLI auslesen" t_wp_config_mit_php
+run_test "wp-config.php, wenn 'php' die CGI-Variante ist (Strato)" t_wp_config_mit_cgi_php
+run_test "Erkennung eines nutzbaren PHP-CLI, BACKUP_PHP_BIN" t_php_cli_erkennung
+run_test "Hinweis, wenn Werte nicht in der Datei stehen (getenv, require)" t_wp_config_nicht_lesbare_werte
 
 echo
 echo "======================================"

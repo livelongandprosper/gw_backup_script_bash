@@ -348,13 +348,28 @@ function resolve_dir_path() {
 function extract_wp_constant_sed() {
     local file="$1"
     local const_name="$2"
-    sed -n -E "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]${const_name}['\"][[:space:]]*,[[:space:]]*['\"]([^'\"]*)['\"][[:space:]]*\).*/\1/p" "$file" 2>/dev/null | head -n 1
+    local val
+    # Format mit einfachen Anführungszeichen: define('NAME', 'wert');
+    val=$(tr -d '\r' < "$file" 2>/dev/null | sed -n "s/^[[:space:]]*define[[:space:]]*([[:space:]]*['\"]${const_name}['\"][[:space:]]*,[[:space:]]*'\([^']*\)'.*/\1/p" | head -n 1)
+    if [ -z "$val" ]; then
+        # Format mit doppelten Anführungszeichen: define('NAME', "wert");
+        val=$(tr -d '\r' < "$file" 2>/dev/null | sed -n "s/^[[:space:]]*define[[:space:]]*([[:space:]]*['\"]${const_name}['\"][[:space:]]*,[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1)
+    fi
+    if [ -z "$val" ]; then
+        # Format ohne Anführungszeichen (z.B. booleans/zahlen): define('NAME', true);
+        val=$(tr -d '\r' < "$file" 2>/dev/null | sed -n "s/^[[:space:]]*define[[:space:]]*([[:space:]]*['\"]${const_name}['\"][[:space:]]*,[[:space:]]*\([a-zA-Z0-9_]*\)[[:space:]]*);.*/\1/p" | head -n 1)
+    fi
+    echo "$val"
 }
 
 # Liest Datenbank-, Website- und Debug-Parameter aus einer wp-config.php aus
 function parse_wp_config_file() {
     local wp_config_file="$1"
     [ -f "$wp_config_file" ] || return 1
+    if [ ! -r "$wp_config_file" ]; then
+        echo "Warnung: '$wp_config_file' ist nicht lesbar (fehlende Dateirechte)." >&2
+        return 1
+    fi
 
     WP_PARSED_DB_NAME=""
     WP_PARSED_DB_USER=""
@@ -368,71 +383,112 @@ function parse_wp_config_file() {
 
     if command -v php >/dev/null 2>&1; then
         local php_parser_script='
+            if (!function_exists("token_get_all")) exit(2);
             $file = $argv[1] ?? "";
-            if (!file_exists($file)) exit(1);
-            $content = file_get_contents($file);
-            $tokens = token_get_all($content);
+            if (!is_readable($file)) exit(1);
+            $content = @file_get_contents($file);
+            if ($content === false) exit(1);
+            $tokens = @token_get_all($content);
             $defines = [];
+            $vars = [];
             $table_prefix = "wp_";
-
             $count = count($tokens);
+            $unescape = function($raw) {
+                $quote = $raw[0];
+                $inner = substr($raw, 1, -1);
+                if ($quote === "\x27") {
+                    return str_replace(["\\\\", "\\\x27"], ["\\", "\x27"], $inner);
+                }
+                return stripcslashes($inner);
+            };
+            $next_non_ws = function($idx) use ($tokens, $count) {
+                while ($idx < $count) {
+                    $t = $tokens[$idx];
+                    if (is_array($t) && ($t[0] === T_WHITESPACE || $t[0] === T_COMMENT || $t[0] === T_DOC_COMMENT)) {
+                        $idx++;
+                        continue;
+                    }
+                    return $idx;
+                }
+                return $count;
+            };
+
             for ($i = 0; $i < $count; $i++) {
                 $t = $tokens[$i];
                 if (is_array($t) && $t[0] === T_STRING && strtolower($t[1]) === "define") {
-                    $j = $i + 1;
-                    while ($j < $count && (is_array($tokens[$j]) && ($tokens[$j][0] === T_WHITESPACE || $tokens[$j][0] === T_COMMENT || $tokens[$j][0] === T_DOC_COMMENT) || $tokens[$j] === "(")) {
-                        $j++;
-                    }
-                    $const_name = null;
-                    if ($j < $count && is_array($tokens[$j]) && $tokens[$j][0] === T_CONSTANT_ENCAPSED_STRING) {
-                        $const_name = trim($tokens[$j][1], "\x22\x27");
-                    }
-                    if ($const_name) {
-                        while ($j < $count && $tokens[$j] !== ",") {
-                            $j++;
-                        }
-                        $j++;
-                        while ($j < $count && is_array($tokens[$j]) && ($tokens[$j][0] === T_WHITESPACE || $tokens[$j][0] === T_COMMENT || $tokens[$j][0] === T_DOC_COMMENT)) {
-                            $j++;
-                        }
-                        if ($j < $count) {
-                            $val = $tokens[$j];
-                            if (is_array($val)) {
-                                if ($val[0] === T_CONSTANT_ENCAPSED_STRING) {
-                                    $defines[$const_name] = trim($val[1], "\x22\x27");
-                                } elseif ($val[0] === T_STRING) {
-                                    $defines[$const_name] = (strtolower($val[1]) === "true") ? "true" : ((strtolower($val[1]) === "false") ? "false" : $val[1]);
+                    $j = $next_non_ws($i + 1);
+                    if ($j < $count && $tokens[$j] === "(") {
+                        $j = $next_non_ws($j + 1);
+                        if ($j < $count && is_array($tokens[$j]) && $tokens[$j][0] === T_CONSTANT_ENCAPSED_STRING) {
+                            $const_name = $unescape($tokens[$j][1]);
+                            $j = $next_non_ws($j + 1);
+                            if ($j < $count && $tokens[$j] === ",") {
+                                $j = $next_non_ws($j + 1);
+                                if ($j < $count && is_array($tokens[$j])) {
+                                    $val = $tokens[$j];
+                                    if ($val[0] === T_CONSTANT_ENCAPSED_STRING) {
+                                        $defines[$const_name] = $unescape($val[1]);
+                                    } elseif ($val[0] === T_VARIABLE && array_key_exists($val[1], $vars)) {
+                                        $defines[$const_name] = $vars[$val[1]];
+                                    } elseif ($val[0] === T_STRING) {
+                                        $after = $next_non_ws($j + 1);
+                                        if ($after < $count && $tokens[$after] === "(") {
+                                            if (strtolower($val[1]) === "getenv") {
+                                                $arg_idx = $next_non_ws($after + 1);
+                                                if ($arg_idx < $count && is_array($tokens[$arg_idx]) && $tokens[$arg_idx][0] === T_CONSTANT_ENCAPSED_STRING) {
+                                                    $env_val = getenv($unescape($tokens[$arg_idx][1]));
+                                                    if ($env_val !== false) $defines[$const_name] = $env_val;
+                                                }
+                                            }
+                                        } else {
+                                            $lower = strtolower($val[1]);
+                                            if ($lower === "true") $defines[$const_name] = "true";
+                                            elseif ($lower === "false") $defines[$const_name] = "false";
+                                            elseif ($lower === "null") $defines[$const_name] = "null";
+                                            else $defines[$const_name] = $val[1];
+                                        }
+                                    } elseif ($val[0] === T_LNUMBER || $val[0] === T_DNUMBER) {
+                                        $defines[$const_name] = $val[1];
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if (is_array($t) && $t[0] === T_VARIABLE && $t[1] === "$table_prefix") {
-                    $j = $i + 1;
-                    while ($j < $count && ($tokens[$j] === "=" || (is_array($tokens[$j]) && $tokens[$j][0] === T_WHITESPACE))) {
-                        $j++;
-                    }
-                    if ($j < $count && is_array($tokens[$j]) && $tokens[$j][0] === T_CONSTANT_ENCAPSED_STRING) {
-                        $table_prefix = trim($tokens[$j][1], "\x22\x27");
+                } elseif (is_array($t) && $t[0] === T_VARIABLE) {
+                    $var_name = $t[1];
+                    $j = $next_non_ws($i + 1);
+                    if ($j < $count && $tokens[$j] === "=") {
+                        $j = $next_non_ws($j + 1);
+                        if ($j < $count && is_array($tokens[$j]) && $tokens[$j][0] === T_CONSTANT_ENCAPSED_STRING) {
+                            $var_val = $unescape($tokens[$j][1]);
+                            $vars[$var_name] = $var_val;
+                            if ($var_name === "\$table_prefix") {
+                                $table_prefix = $var_val;
+                            }
+                        }
                     }
                 }
             }
 
-            echo "DB_NAME=" . ($defines["DB_NAME"] ?? "") . "\n";
-            echo "DB_USER=" . ($defines["DB_USER"] ?? "") . "\n";
-            echo "DB_PASSWORD=" . ($defines["DB_PASSWORD"] ?? "") . "\n";
-            echo "DB_HOST=" . ($defines["DB_HOST"] ?? "") . "\n";
-            echo "TABLE_PREFIX=" . $table_prefix . "\n";
-            echo "WP_HOME=" . ($defines["WP_HOME"] ?? "") . "\n";
-            echo "WP_SITEURL=" . ($defines["WP_SITEURL"] ?? "") . "\n";
-            echo "WP_DEBUG=" . ($defines["WP_DEBUG"] ?? "") . "\n";
-            echo "WP_DEBUG_LOG=" . ($defines["WP_DEBUG_LOG"] ?? "") . "\n";
+            echo "DB_NAME\t" . rawurlencode((string)($defines["DB_NAME"] ?? "")) . "\n";
+            echo "DB_USER\t" . rawurlencode((string)($defines["DB_USER"] ?? "")) . "\n";
+            echo "DB_PASSWORD\t" . rawurlencode((string)($defines["DB_PASSWORD"] ?? "")) . "\n";
+            echo "DB_HOST\t" . rawurlencode((string)($defines["DB_HOST"] ?? "")) . "\n";
+            echo "TABLE_PREFIX\t" . rawurlencode((string)$table_prefix) . "\n";
+            echo "WP_HOME\t" . rawurlencode((string)($defines["WP_HOME"] ?? "")) . "\n";
+            echo "WP_SITEURL\t" . rawurlencode((string)($defines["WP_SITEURL"] ?? "")) . "\n";
+            echo "WP_DEBUG\t" . rawurlencode((string)($defines["WP_DEBUG"] ?? "")) . "\n";
+            echo "WP_DEBUG_LOG\t" . rawurlencode((string)($defines["WP_DEBUG_LOG"] ?? "")) . "\n";
         '
 
         local parsed_output
         parsed_output=$(php -r "$php_parser_script" "$wp_config_file" 2>/dev/null)
         if [ -n "$parsed_output" ]; then
-            while IFS='=' read -r key val; do
+            while IFS=$'\t' read -r key enc_val; do
+                local val=""
+                if [ -n "$enc_val" ]; then
+                    printf -v val '%b' "${enc_val//%/\\x}"
+                fi
                 case "$key" in
                     DB_NAME) WP_PARSED_DB_NAME="$val" ;;
                     DB_USER) WP_PARSED_DB_USER="$val" ;;
@@ -457,14 +513,17 @@ function parse_wp_config_file() {
     [ -z "$WP_PARSED_SITEURL" ] && WP_PARSED_SITEURL="$(extract_wp_constant_sed "$wp_config_file" "WP_SITEURL")"
 
     if [ -z "$WP_PARSED_TABLE_PREFIX" ]; then
-        WP_PARSED_TABLE_PREFIX=$(sed -n -E 's/^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*['\''"]([^'\''"]*)['\''"][[:space:]]*;.*/\1/p' "$wp_config_file" 2>/dev/null | head -n 1)
+        WP_PARSED_TABLE_PREFIX=$(tr -d '\r' < "$wp_config_file" 2>/dev/null | sed -n 's/^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*'\''\([^'\'']*\)'\''[[:space:]]*;.*/\1/p' | head -n 1)
+        if [ -z "$WP_PARSED_TABLE_PREFIX" ]; then
+            WP_PARSED_TABLE_PREFIX=$(tr -d '\r' < "$wp_config_file" 2>/dev/null | sed -n 's/^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*;.*/\1/p' | head -n 1)
+        fi
         WP_PARSED_TABLE_PREFIX=${WP_PARSED_TABLE_PREFIX:-wp_}
     fi
 
     return 0
 }
 
-# Sucht in einem Ordner, dessen Unterordnern (bis 2. Ebene) oder übergeordnetem Ordner nach wp-config.php
+# Sucht in einem Ordner, dessen Unterordnern (bis 3. Ebene, inkl. Symlinks) oder übergeordnetem Ordner nach wp-config.php
 function find_wp_config_in_path() {
     local base_dir="$1"
     [ -d "$base_dir" ] || return 1
@@ -473,7 +532,9 @@ function find_wp_config_in_path() {
         "$base_dir/wp-config.php"
         "$base_dir/public_html/wp-config.php"
         "$base_dir/htdocs/wp-config.php"
+        "$base_dir/httpdocs/wp-config.php"
         "$base_dir/web/wp-config.php"
+        "$base_dir/www/wp-config.php"
         "$base_dir/wordpress/wp-config.php"
         "$base_dir/wp/wp-config.php"
     )
@@ -485,9 +546,9 @@ function find_wp_config_in_path() {
         fi
     done
 
-    # Auch in weiteren Unterordnern bis zur zweiten Ebene suchen (z.B. <base>/<ebene1>/<ebene2>/wp-config.php)
+    # Auch in weiteren Unterordnern bis zur dritten Ebene suchen (inkl. Symlinks, kürzesten Pfad bevorzugen)
     local found_nested=""
-    found_nested=$(find "$base_dir" -maxdepth 3 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" 2>/dev/null | head -n 1)
+    found_nested=$(find -L "$base_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" ! -path "*/backup*/*" ! -path "*/wp-content/*" 2>/dev/null | awk -F'/' '{print NF "\t" $0}' | sort -n | head -n 1 | cut -f2-)
     if [ -n "$found_nested" ] && [ -f "$found_nested" ]; then
         echo "$found_nested"
         return 0
@@ -1004,7 +1065,7 @@ function run_setup_wizard() {
                 local found_configs=()
                 while IFS= read -r -d '' cfg; do
                     found_configs+=("$cfg")
-                done < <(find "$resolved_scan_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" -print0 2>/dev/null)
+                done < <(find -L "$resolved_scan_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" ! -path "*/backup*/*" ! -path "*/wp-content/*" -print0 2>/dev/null)
 
                 for cfg in "${found_configs[@]}"; do
                     local cur_site_dir cur_proj_name

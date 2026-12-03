@@ -1747,11 +1747,15 @@ function extract_wp_constant_sed() {
     local file="$1"
     local const_name="$2"
     local val
-    # Format mit Anführungszeichen: define('NAME', 'wert');
-    val=$(sed -n "s/^[[:space:]]*define([[:space:]]*['\"]${const_name}['\"][[:space:]]*,[[:space:]]*['\"]\([^'\"]*\)['\"][[:space:]]*);.*/\1/p" "$file" | head -n 1)
+    # Format mit einfachen Anführungszeichen: define('NAME', 'wert');
+    val=$(tr -d '\r' < "$file" 2>/dev/null | sed -n "s/^[[:space:]]*define[[:space:]]*([[:space:]]*['\"]${const_name}['\"][[:space:]]*,[[:space:]]*'\([^']*\)'.*/\1/p" | head -n 1)
+    if [ -z "$val" ]; then
+        # Format mit doppelten Anführungszeichen: define('NAME', "wert");
+        val=$(tr -d '\r' < "$file" 2>/dev/null | sed -n "s/^[[:space:]]*define[[:space:]]*([[:space:]]*['\"]${const_name}['\"][[:space:]]*,[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1)
+    fi
     if [ -z "$val" ]; then
         # Format ohne Anführungszeichen (z.B. booleans/zahlen): define('NAME', true);
-        val=$(sed -n "s/^[[:space:]]*define([[:space:]]*['\"]${const_name}['\"][[:space:]]*,[[:space:]]*\([a-zA-Z0-9_]*\)[[:space:]]*);.*/\1/p" "$file" | head -n 1)
+        val=$(tr -d '\r' < "$file" 2>/dev/null | sed -n "s/^[[:space:]]*define[[:space:]]*([[:space:]]*['\"]${const_name}['\"][[:space:]]*,[[:space:]]*\([a-zA-Z0-9_]*\)[[:space:]]*);.*/\1/p" | head -n 1)
     fi
     echo "$val"
 }
@@ -1760,6 +1764,10 @@ function extract_wp_constant_sed() {
 function parse_wp_config_file() {
     local wp_config_file="$1"
     [ -f "$wp_config_file" ] || return 1
+    if [ ! -r "$wp_config_file" ]; then
+        echo "Warnung: '$wp_config_file' ist nicht lesbar (fehlende Dateirechte)." >&2
+        return 1
+    fi
 
     WP_PARSED_DB_NAME=""
     WP_PARSED_DB_USER=""
@@ -1777,6 +1785,7 @@ function parse_wp_config_file() {
     if command -v php >/dev/null 2>&1; then
         local parsed_output
         parsed_output=$(php -r '
+        if (!function_exists("token_get_all")) exit(2);
         $file = $argv[1];
         $content = @file_get_contents($file);
         if ($content === false) exit(1);
@@ -1795,79 +1804,101 @@ function parse_wp_config_file() {
             "WP_DEBUG_DISPLAY" => "false",
             "SCRIPT_DEBUG" => "false"
         ];
+        $vars = [];
+        $unescape = function($raw) {
+            $quote = $raw[0];
+            $inner = substr($raw, 1, -1);
+            if ($quote === "\x27") {
+                return str_replace(["\\\\", "\\\x27"], ["\\", "\x27"], $inner);
+            }
+            return stripcslashes($inner);
+        };
+        $next_non_ws = function($idx) use ($tokens, $count) {
+            while ($idx < $count) {
+                $t = $tokens[$idx];
+                if (is_array($t) && ($t[0] === T_WHITESPACE || $t[0] === T_COMMENT || $t[0] === T_DOC_COMMENT)) {
+                    $idx++;
+                    continue;
+                }
+                return $idx;
+            }
+            return $count;
+        };
         for ($i = 0; $i < $count; $i++) {
             if (is_array($tokens[$i])) {
                 if ($tokens[$i][0] === T_STRING && strtolower($tokens[$i][1]) === "define") {
                     $name = null;
                     $val = null;
-                    $j = $i + 1;
-                    while ($j < $count && $tokens[$j] !== ";") {
-                        if (is_array($tokens[$j])) {
-                            $tok_type = $tokens[$j][0];
-                            $raw = $tokens[$j][1];
-                            if ($tok_type === T_CONSTANT_ENCAPSED_STRING) {
-                                $quote = $raw[0];
-                                $inner = substr($raw, 1, -1);
-                                if ($quote === "\x27") {
-                                    $unescaped = str_replace(["\\\\", "\\\x27"], ["\\", "\x27"], $inner);
-                                } else {
-                                    $unescaped = stripcslashes($inner);
-                                }
-                                if ($name === null) {
-                                    $name = $unescaped;
-                                } else if ($val === null) {
-                                    $val = $unescaped;
-                                    break;
-                                }
-                            } elseif ($tok_type === T_STRING) {
-                                $lower = strtolower($raw);
-                                if ($name === null) {
-                                    $name = $raw;
-                                } else if ($val === null) {
-                                    if ($lower === "true") $val = "true";
-                                    elseif ($lower === "false") $val = "false";
-                                    elseif ($lower === "null") $val = "null";
-                                    else $val = $raw;
-                                    break;
-                                }
-                            } elseif ($tok_type === T_LNUMBER || $tok_type === T_DNUMBER) {
-                                if ($val === null && $name !== null) {
-                                    $val = $raw;
-                                    break;
+                    $j = $next_non_ws($i + 1);
+                    if ($j < $count && $tokens[$j] === "(") {
+                        $j = $next_non_ws($j + 1);
+                        if ($j < $count && is_array($tokens[$j]) && $tokens[$j][0] === T_CONSTANT_ENCAPSED_STRING) {
+                            $name = $unescape($tokens[$j][1]);
+                            $j = $next_non_ws($j + 1);
+                            if ($j < $count && $tokens[$j] === ",") {
+                                $j = $next_non_ws($j + 1);
+                                if ($j < $count && is_array($tokens[$j])) {
+                                    $tok_type = $tokens[$j][0];
+                                    $raw = $tokens[$j][1];
+                                    if ($tok_type === T_CONSTANT_ENCAPSED_STRING) {
+                                        $val = $unescape($raw);
+                                    } elseif ($tok_type === T_VARIABLE && array_key_exists($raw, $vars)) {
+                                        $val = $vars[$raw];
+                                    } elseif ($tok_type === T_STRING) {
+                                        $after = $next_non_ws($j + 1);
+                                        if ($after < $count && $tokens[$after] === "(") {
+                                            // Funktionsaufruf (z. B. getenv("DB_NAME")): nur bei getenv prüfen, sonst leer lassen
+                                            if (strtolower($raw) === "getenv") {
+                                                $arg_idx = $next_non_ws($after + 1);
+                                                if ($arg_idx < $count && is_array($tokens[$arg_idx]) && $tokens[$arg_idx][0] === T_CONSTANT_ENCAPSED_STRING) {
+                                                    $env_val = getenv($unescape($tokens[$arg_idx][1]));
+                                                    if ($env_val !== false) $val = $env_val;
+                                                }
+                                            }
+                                        } else {
+                                            $lower = strtolower($raw);
+                                            if ($lower === "true") $val = "true";
+                                            elseif ($lower === "false") $val = "false";
+                                            elseif ($lower === "null") $val = "null";
+                                            else $val = $raw;
+                                        }
+                                    } elseif ($tok_type === T_LNUMBER || $tok_type === T_DNUMBER) {
+                                        $val = $raw;
+                                    }
                                 }
                             }
                         }
-                        $j++;
                     }
                     if ($name !== null && $val !== null && array_key_exists($name, $data)) {
                         $data[$name] = $val;
                     }
-                } elseif ($tokens[$i][0] === T_VARIABLE && $tokens[$i][1] === "\$table_prefix") {
-                    $j = $i + 1;
-                    while ($j < $count && $tokens[$j] !== ";") {
-                        if (is_array($tokens[$j]) && $tokens[$j][0] === T_CONSTANT_ENCAPSED_STRING) {
-                            $raw = $tokens[$j][1];
-                            $quote = $raw[0];
-                            $inner = substr($raw, 1, -1);
-                            if ($quote === "\x27") {
-                                $data["table_prefix"] = str_replace(["\\\\", "\\\x27"], ["\\", "\x27"], $inner);
-                            } else {
-                                $data["table_prefix"] = stripcslashes($inner);
+                } elseif ($tokens[$i][0] === T_VARIABLE) {
+                    $var_name = $tokens[$i][1];
+                    $j = $next_non_ws($i + 1);
+                    if ($j < $count && $tokens[$j] === "=") {
+                        $j = $next_non_ws($j + 1);
+                        if ($j < $count && is_array($tokens[$j]) && $tokens[$j][0] === T_CONSTANT_ENCAPSED_STRING) {
+                            $var_val = $unescape($tokens[$j][1]);
+                            $vars[$var_name] = $var_val;
+                            if ($var_name === "\$table_prefix") {
+                                $data["table_prefix"] = $var_val;
                             }
-                            break;
                         }
-                        $j++;
                     }
                 }
             }
         }
         foreach ($data as $k => $v) {
-            echo $k . "\t" . $v . "\n";
+            echo $k . "\t" . rawurlencode((string)$v) . "\n";
         }
         ' "$wp_config_file" 2>/dev/null)
 
         if [ -n "$parsed_output" ]; then
-            while IFS=$'\t' read -r k v; do
+            while IFS=$'\t' read -r k enc_v; do
+                local v=""
+                if [ -n "$enc_v" ]; then
+                    printf -v v '%b' "${enc_v//%/\\x}"
+                fi
                 case "$k" in
                     DB_NAME) WP_PARSED_DB_NAME="$v" ;;
                     DB_USER) WP_PARSED_DB_USER="$v" ;;
@@ -1894,13 +1925,19 @@ function parse_wp_config_file() {
     WP_PARSED_DB_HOST="${WP_PARSED_DB_HOST:-localhost}"
     WP_PARSED_SITEURL="$(extract_wp_constant_sed "$wp_config_file" WP_SITEURL)"
     WP_PARSED_HOME="$(extract_wp_constant_sed "$wp_config_file" WP_HOME)"
+    local parsed_prefix
+    parsed_prefix=$(tr -d '\r' < "$wp_config_file" 2>/dev/null | sed -n 's/^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*'\''\([^'\'']*\)'\''[[:space:]]*;.*/\1/p' | head -n 1)
+    if [ -z "$parsed_prefix" ]; then
+        parsed_prefix=$(tr -d '\r' < "$wp_config_file" 2>/dev/null | sed -n 's/^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*;.*/\1/p' | head -n 1)
+    fi
+    WP_PARSED_PREFIX="${parsed_prefix:-wp_}"
     WP_PARSED_DEBUG="$(extract_wp_constant_sed "$wp_config_file" WP_DEBUG)"
     WP_PARSED_DEBUG_LOG="$(extract_wp_constant_sed "$wp_config_file" WP_DEBUG_LOG)"
     WP_PARSED_DEBUG_DISPLAY="$(extract_wp_constant_sed "$wp_config_file" WP_DEBUG_DISPLAY)"
     WP_PARSED_SCRIPT_DEBUG="$(extract_wp_constant_sed "$wp_config_file" SCRIPT_DEBUG)"
 }
 
-# Sucht in einem Ordner, dessen Unterordnern (bis 2. Ebene) oder übergeordnetem Ordner nach wp-config.php
+# Sucht in einem Ordner, dessen Unterordnern (bis 3. Ebene, inkl. Symlinks) oder übergeordnetem Ordner nach wp-config.php
 function find_wp_config_in_path() {
     local base_dir="$1"
     [ -d "$base_dir" ] || return 1
@@ -1909,7 +1946,9 @@ function find_wp_config_in_path() {
         "$base_dir/wp-config.php"
         "$base_dir/public_html/wp-config.php"
         "$base_dir/htdocs/wp-config.php"
+        "$base_dir/httpdocs/wp-config.php"
         "$base_dir/web/wp-config.php"
+        "$base_dir/www/wp-config.php"
         "$base_dir/wordpress/wp-config.php"
         "$base_dir/wp/wp-config.php"
     )
@@ -1921,9 +1960,9 @@ function find_wp_config_in_path() {
         fi
     done
 
-    # Auch in weiteren Unterordnern bis zur zweiten Ebene suchen (z.B. <base>/<ebene1>/<ebene2>/wp-config.php)
+    # Auch in weiteren Unterordnern bis zur dritten Ebene suchen (inkl. Symlinks, kürzesten Pfad bevorzugen)
     local found_nested=""
-    found_nested=$(find "$base_dir" -maxdepth 3 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" 2>/dev/null | head -n 1)
+    found_nested=$(find -L "$base_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" ! -path "*/backup*/*" ! -path "*/wp-content/*" 2>/dev/null | awk -F'/' '{print NF "\t" $0}' | sort -n | head -n 1 | cut -f2-)
     if [ -n "$found_nested" ] && [ -f "$found_nested" ]; then
         echo "$found_nested"
         return 0
@@ -2154,7 +2193,7 @@ function scan_and_setup_wordpress_sites() {
     local found_configs=()
     while IFS= read -r -d '' cfg; do
         found_configs+=("$cfg")
-    done < <(find "$resolved_scan_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" -print0 2>/dev/null)
+    done < <(find -L "$resolved_scan_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" ! -path "*/backup*/*" ! -path "*/wp-content/*" -print0 2>/dev/null)
 
     if [ "${#found_configs[@]}" -eq 0 ]; then
         echo "Keine WordPress-Installationen in '$resolved_scan_dir' gefunden."
@@ -3106,12 +3145,7 @@ function run_pre_backup_checks() {
     # 3. WordPress-Prüfung (falls WordPress vorhanden)
     local wp_config_candidate=""
     if [ -n "$p_src" ] && [ -d "$p_src" ]; then
-        for wp_cand in "$p_src/wp-config.php" "$p_src/public_html/wp-config.php" "$p_src/htdocs/wp-config.php" "$p_src/wordpress/wp-config.php" "$(dirname "$p_src")/wp-config.php"; do
-            if [ -f "$wp_cand" ]; then
-                wp_config_candidate="$wp_cand"
-                break
-            fi
-        done
+        wp_config_candidate="$(find_wp_config_in_path "$p_src" 2>/dev/null || true)"
     fi
 
     if [ -n "$wp_config_candidate" ] && [ -f "$wp_config_candidate" ]; then
@@ -4548,12 +4582,15 @@ function run_backup_for_project() {
 
     # WordPress-Tabellenpräfix ermitteln (falls WordPress-Ordner vorhanden)
     local wp_table_prefix=""
+    local wp_parsed_db_name=""
     if [ -n "$source_files_dir" ] && [ -d "$source_files_dir" ]; then
         local found_wp_config=""
         found_wp_config="$(find_wp_config_in_path "$source_files_dir")"
         if [ -n "$found_wp_config" ] && [ -f "$found_wp_config" ]; then
-            parse_wp_config_file "$found_wp_config"
-            wp_table_prefix="${WP_PARSED_PREFIX:-wp_}"
+            if parse_wp_config_file "$found_wp_config"; then
+                wp_table_prefix="${WP_PARSED_PREFIX:-wp_}"
+                wp_parsed_db_name="$WP_PARSED_DB_NAME"
+            fi
         fi
     fi
 
@@ -4584,8 +4621,14 @@ function run_backup_for_project() {
                     prev_db_file=$(ls -t "$backup_destiantion"${projekt_basis_dateiname}_*_"${current_db_name}".sql.zip 2>/dev/null | grep -v "$created_db_dump_file" | head -n 1)
                     [ -z "$prev_db_file" ] && prev_db_file=$(ls -t "$backup_destiantion"${projekt_basis_dateiname}_*_"${current_db_name}".sql 2>/dev/null | grep -v "$created_db_dump_file" | head -n 1)
 
-                    # Selbstprüfung des DB-Backups durchführen
-                    verify_backup "$created_db_dump_file" "db" "$current_db_name" "$wp_table_prefix" "$prev_db_file" "$log_file_name"
+                    # Selbstprüfung des DB-Backups durchführen (bei mehreren DBs nur die passende WP-DB auf WP-Tabellen prüfen)
+                    local verify_prefix=""
+                    if [ -n "$wp_table_prefix" ]; then
+                        if [ "${#db_names[@]}" -eq 1 ] || { [ -n "$wp_parsed_db_name" ] && [ "$current_db_name" == "$wp_parsed_db_name" ]; }; then
+                            verify_prefix="$wp_table_prefix"
+                        fi
+                    fi
+                    verify_backup "$created_db_dump_file" "db" "$current_db_name" "$verify_prefix" "$prev_db_file" "$log_file_name"
                     local v_db_status=$?
                     local file_bytes
                     file_bytes="$(get_file_size_bytes "$created_db_dump_file")"

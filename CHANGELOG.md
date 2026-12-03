@@ -97,6 +97,10 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
   - `scan_and_setup_wordpress_sites()` (`--scan-wp` / automatische Ersteinrichtung) fragt nun pro Installation optional ab, ob Backups extern per SFTP und/oder rsync übertragen und nach erfolgreicher Übertragung lokal gelöscht werden sollen (`DELETE_IF_TRANSMITTED`). Bei mehreren Installationen werden eingegebene Remote-Daten automatisch als Standardvorschlag für nachfolgende Projekte übernommen.
 - **SFTP-Passwort-Authentifizierung im Batch-Modus (`backup_full_db_files_zip.sh`):**
   - Bei allen SFTP-Batch-Aufrufen (`-b`) mit `SFTP_PASSWORD` (Upload, Verbindungstest und Remote-Retention) wird nun explizit `-o BatchMode=no` übergeben, da `sftp -b` intern `-obatchmode yes` setzt und OpenSSH `8.4+` sonst `SSH_ASKPASS` blockiert (`Permission denied (publickey,password)`).
+- **WordPress-Ordnersuche, `wp-config.php`-Parsing & DB-Präfix-Prüfung (`backup_full_db_files_zip.sh`, `update_wp.sh`):**
+  - `find_wp_config_in_path()` und die Auto-Scans folgen nun Symlinks (`find -L`), durchsuchen bis zur 3. Unterebene (`-maxdepth 4`), prüfen zusätzlich `httpdocs/` und `www/`, schließen `wp-content/` sowie `backup*/` aus und bevorzugen den kürzesten Pfad; `run_pre_backup_checks()` nutzt nun ebenfalls `find_wp_config_in_path()`.
+  - `parse_wp_config_file()` und `extract_wp_constant_sed()` prüfen Leserechte (`-r`), entfernen CRLF (`\r`), unterstützen Leerzeichen vor `define (...)`, Single-/Double-Quotes mit Sonderzeichen sowie einfache String-Variablen, ignorieren Funktionsaufrufe wie `getenv()` statt Funktionsnamen einzulesen (mit optionaler Env-Auflösung), nutzen sicheres `rawurlencode`-Encoding statt roher Tabs und verwenden ausschließlich POSIX-kompatibles `sed` ohne `-E`.
+  - `$table_prefix` wird nun auch im `sed`-Fallback von `backup_full_db_files_zip.sh` ausgelesen; bei Multi-DB-Projekten wird die WordPress-Tabellenprüfung in `verify_backup()` nur noch auf die zugehörige WordPress-Datenbank angewendet.
 
 ---
 

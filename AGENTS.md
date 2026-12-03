@@ -41,6 +41,11 @@ Dieses Dokument beschreibt die verbindlichen Konventionen, technischen Standards
 - **Konfigurationsdateien & Variablenhygiene:**
   - Beim Schreiben von `.env.*`, `.update.*` oder `.gotenberg` Werte immer sauber für die Shell quoten/escapen (`quote_shell_value`).
   - Vor dem Einlesen eines neuen Projekts in Schleifen (`--project=alle`) müssen alle projektbezogenen Variablen auf definierte Standardwerte zurückgesetzt werden, damit keine Werte aus dem vorherigen Projekt durchschlagen.
+- **Eingebetteter PHP-Code (`php -r '...'`):**
+  - Der PHP-Code steht in einem einfach gequoteten Bash-String. Ein einzelnes Hochkomma im PHP-Code beendet diesen String unbemerkt (`bash -n` bleibt grün) und verstümmelt den Code. Hochkommas daher immer als `\x27` (in doppelt gequoteten PHP-Strings) schreiben, niemals direkt.
+  - Nach jeder Änderung an eingebettetem PHP-Code `./test_backup_suite.sh` ausführen (prüft den Code, der tatsächlich bei PHP ankommt, und stellt echte Dumps wieder her).
+- **Projektdateien:** Ob eine `.env.*`-Datei ein Projekt ist, entscheidet ausschließlich `is_project_env_file()` (keine `.bak`-/`.tmp`-/Editor-Dateien).
+- **Datumsberechnung:** Alter, Kalenderwoche und Monat von Backup-Sätzen werden rein in Bash berechnet (`parse_timestamp_date_info()`). Keine Löschentscheidung darf von `date -d`/`date -j` abhängen; bei nicht lesbarem Datum wird behalten.
 - **Geheimnisse schützen:** Passwörter, API-Tokens oder Basic-Auth-Daten niemals als sichtbare CLI-Argumente übergeben (z. B. `curl -K -` über `stdin` nutzen).
 - **Webroot-Schutz:** Sensible Dateien und Ordner (`.env*`, `.update*`, `.gotenberg*`, `.git*`, `*.log`, `*.sh`, `*.json`, `*.lock`, `log/`, `status/`, `update-runs/`, `bin/`) werden per `.htaccess` vor Webzugriff geschützt.
 
@@ -78,5 +83,8 @@ Nach Änderungen an den Skripten sind mindestens folgende Prüfungen durchzufüh
    - `./backup_full_db_files_zip.sh --help` bzw. `./update_wp.sh --help`
 2. **Retention-Testsuite:**
    - Bei Änderungen an `backup_full_db_files_zip.sh` (insbesondere Retention, Satzgruppierung, Bereinigung, CLI/Status) immer `./test_retention_suite.sh` ausführen.
-3. **Gezielte Funktionstests:**
+3. **Backup-Testsuite (echte Datenbank, Restore, Übertragung):**
+   - Bei Änderungen an Dump, Restore, Selbstprüfung, Sperren, Datei-Sicherung oder SFTP/rsync immer `./test_backup_suite.sh` ausführen (Test-Datenbank standardmäßig `root`/`root` auf `localhost`, einstellbar über `TEST_DB_HOST`, `TEST_DB_USER`, `TEST_DB_PASSWORD`).
+   - Ein Dump gilt erst als geprüft, wenn er wieder eingespielt und mit dem Original verglichen wurde (Roundtrip). Übersprungene Tests sind kein „bestanden“.
+4. **Gezielte Funktionstests:**
    - Neue oder geänderte Hilfsfunktionen (z. B. HTML-Vergleich, Sitemap-Parser, `find_wp_config_in_path()`) isoliert gegen reproduzierbare Testdaten bzw. lokale Teststrukturen prüfen.

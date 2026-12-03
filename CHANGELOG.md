@@ -7,6 +7,47 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [2.3.1] - 2026-12-03
+
+Fehlerbereinigung nach einer vollständigen Code-Durchsicht von `backup_full_db_files_zip.sh`.
+Alle Punkte sind durch neue Tests abgedeckt (`test_backup_suite.sh`, erweiterte `test_retention_suite.sh`).
+
+### Behoben
+- **PHP-Datenbank-Dumper schrieb unbrauchbare Dumps (kritisch):** Im mysqli-Zweig von `backup_db_via_php()` beendete ein einzelnes Hochkomma im PHP-Code den einfach gequoteten Bash-String. Bei PHP kam dadurch verstümmelter Code an, und jeder Wert im Dump wurde durch ein Textfragment ersetzt. `bash -n` und `verify_backup` bemerkten das nicht. Betroffen waren alle Läufe mit `MYSQLDUMP_BIN='php-fallback'` sowie Cronjob-Läufe auf Servern ohne `mysqldump`/`mariadb-dump`. **Mit dem PHP-Dumper erstellte Datenbank-Backups älterer Versionen sind nicht wiederherstellbar und sollten neu erstellt werden.** Hochkommas im eingebetteten PHP-Code werden jetzt als `\x27` geschrieben.
+- **PHP-Dumper – Binärdaten und BIT-Spalten:** Werte, die kein gültiges UTF-8 sind (BLOB/VARBINARY), werden als Hex-Literal (`0x...`) geschrieben, BIT-Spalten als Zahl. Beides ging zuvor beim Wiedereinspielen kaputt (mysqli und PDO).
+- **`.env.<projekt>.bak` wurde als Projekt gesichert:** Die bei der Staffel-Umstellung angelegte Sicherungskopie lief bei `--project=alle` als eigenes Projekt mit – inklusive zweitem Backup in denselben Ordner und Anwendung der alten Aufbewahrungsregeln. Sicherungskopien und temporäre Dateien (`.bak`, `.orig`, `.save`, `.old`, `.tmp.<pid>`, Editor-Reste) werden jetzt über `is_project_env_file()` ausgeschlossen.
+- **Nur-DB-Sätze galten als „unvollständig“:** Sobald `SOURCE_FILES_DIR` gesetzt war, wurde jeder Satz ohne Datei-Archiv (Lauf mit `--scope=db`) als unvollständig eingestuft und nach 7 Tagen gelöscht – unabhängig von `KEEP_DAILY_DAYS`. Lief ein Projekt dauerhaft nur mit `db`, wurde umgekehrt nie etwas gelöscht. Siehe „Geändert“.
+- **Löschung bei nicht lesbarem Datum:** Konnte `date` den Zeitstempel eines Satzes weder mit `-j` (BSD) noch mit `-d` (GNU) verarbeiten (z. B. SunOS), wurde das Alter ab 1970 gerechnet und alles bis auf `KEEP_MIN_SETS` gelöscht. Alter, ISO-Kalenderwoche und Monat werden jetzt rein in Bash berechnet (`days_from_civil()`, `parse_timestamp_date_info()`); Sätze mit nicht lesbarem Datum werden nie gelöscht (Grund `datum_unlesbar`).
+- **Fehlalarm in `verify_backup` (SIGPIPE):** `echo "$dump_head" | grep -q` führte unter `set -o pipefail` zu „keine gültige mysqldump-Kopfzeile“, sobald in den ersten 40 Zeilen eine sehr lange INSERT-Zeile stand (z. B. erste Tabelle mit wenigen Spalten und großen Inhalten). Die Prüfungen verwenden jetzt Here-Strings.
+- **`DEFINER`-Bereinigung veränderte Inhalte:** Das `sed` lief über den gesamten Dump und ersetzte auch Texte in den Daten, die zufällig `DEFINER=...@...` enthielten. Es werden nur noch Strukturzeilen (`CREATE ...`, `/*!50013 DEFINER=... */`) bearbeitet.
+- **SFTP übertrug bei jedem Lauf den kompletten Backup-Ordner:** Vor dem Upload wird die Dateiliste des Zielservers abgefragt; übertragen werden nur fehlende oder unvollständig übertragene Dateien (Vergleich von Name und Größe). Ist die Liste nicht abrufbar, wird wie bisher alles übertragen.
+- **Backups im Backup:** Liegt der Skriptordner innerhalb von `SOURCE_FILES_DIR`, wurden frühere Backups in jedes neue Datei-ZIP mit eingepackt. Die Backup-Ordner aller Projekte sowie `log/`, `status/`, `update-runs/` und `.ssh/` des Skripts werden in diesem Fall automatisch ausgeschlossen (`build_self_exclude_patterns()`).
+- **Defekte Dateien zählten später als gültiger Satz:** Schlägt die Selbstprüfung fehl, erhält die Datei die Endung `.defekt`. Sie zählt nicht als Satz, wird nicht übertragen und nach 7 Tagen entfernt.
+- **`BACKUP_LIVE_TIME` wurde nicht mehr ausgewertet:** Der in 2.3.0 dokumentierte Rückfall auf `tage` für Altprojekte ohne `RETENTION_MODE` war nicht umgesetzt; diese Projekte räumten nie auf. Umgesetzt in `resolve_retention_settings()`; unbekannte Modi gelten sicherheitshalber als `aus`.
+- **Parallele Läufe / hängende Übertragungen:** Je Projekt gibt es eine Sperre (`.<basisname>.backup.lock`, mit PID; verwaiste Sperren werden übernommen, bei Abbruch per `trap` entfernt). Ein zweiter Lauf desselben Projekts endet mit Exit-Code `2`. SSH-Verbindungen (SFTP und rsync) verwenden `ServerAliveInterval=30` / `ServerAliveCountMax=4`.
+- **`StrictHostKeyChecking=accept-new` auf altem OpenSSH (< 7.6):** Die Option wird nur noch verwendet, wenn der SSH-Client sie kennt. Andernfalls wird dasselbe Verhalten nachgebildet (unbekannter Host-Key einmalig per `ssh-keyscan` eintragen, danach `yes`).
+- **`DB_HOST` mit Socket:** Angaben wie `localhost:/pfad/mysql.sock` wurden als Port übergeben. `parse_db_host()` unterscheidet jetzt Host, Port und Socket – für `mysqldump`, den PHP-Dumper, die Pre-Checks und `--restore`.
+- **`--restore`:** Eine leere oder ungültige Eingabe bei der Auswahl führte zu Index −1 und damit zur letzten Datenbank bzw. zum letzten Backup. Ungültige Eingaben brechen jetzt ab. `host:port` und Sockets werden unterstützt; als Client wird `mysql` oder `mariadb` verwendet.
+- **Aufbewahrungs-Vorschau:** Ohne Remote-Ziel (oder bei leerem Zielverzeichnis) wurden die lokalen Sätze ein zweites Mal als „remote“ angezeigt.
+- **Remote-Aufbewahrung bei SFTP + rsync:** Sind beide Ziele konfiguriert, werden jetzt beide bereinigt (zuvor nur das SFTP-Ziel).
+- **`DELETE_IF_TRANSMITTED`** löscht nur noch die Backup-Dateien des Projekts; fremde Dateien im Backup-Ordner bleiben erhalten.
+- **Log-Bereinigung** richtet sich nach dem Zeitstempel im Dateinamen und trifft keine Logs von Projekten mit ähnlichem Namensanfang (`kunde` / `kunde_alt`) mehr; sie läuft jetzt auch bei `DELETE_IF_TRANSMITTED='true'`.
+- **`upload_ssh_key_via_sftp()`:** Die vorhandene `authorized_keys` wird vor dem Überschreiben auf dem Zielserver als `authorized_keys.vor_backup_key` aufbewahrt.
+- **`--quiet`** gibt jetzt tatsächlich eine einzeilige Zusammenfassung aus.
+- Aufbewahrung arbeitet auch bei Dateinamen mit Leerzeichen korrekt (kein Wort-Splitting mehr); deutlich schneller bei vielen Sätzen.
+- Versionsangabe im Skriptkopf korrigiert.
+
+### Geändert
+- **Definition „vollständiger Satz“:** Ein Satz ist vollständig, wenn er einem gültigen Sicherungsumfang entspricht – `alles` (alle Datenbanken + Dateien), `db` (alle Datenbanken) oder `dateien` (nur Datei-Archiv). Unvollständig ist ein Satz nur noch, wenn Dumps vorhanden sind, aber eine erwartete Datenbank fehlt.
+- **Staffel getrennt nach Sicherungsart:** In der Wochen- und Monatsstaffel wird je Kalenderwoche bzw. -monat der jüngste Satz mit Datenbank(en) **und** der jüngste Satz mit Datei-Archiv behalten. Ein täglicher Nur-DB-Satz verdrängt damit nicht das einzige Datei-Archiv des Zeitraums. Zusätzlich bleibt der jeweils jüngste Satz jeder Sicherungsart unabhängig vom Alter erhalten.
+
+### Hinzugefügt
+- **`test_backup_suite.sh`:** 31 Tests mit echter Testdatenbank (Standard `root`/`root` auf `localhost`, per `TEST_DB_HOST`/`TEST_DB_USER`/`TEST_DB_PASSWORD` einstellbar) und privatem Test-`sshd`. Kern sind Roundtrip-Tests: sichern, Datenbank leeren, über `--restore` wieder einspielen, Prüfsummen vergleichen – für `mysqldump`/`mariadb-dump`, PHP mysqli, PHP PDO und den automatischen PHP-Fallback. Dazu Selbstprüfung, Projekt-Erkennung, Sperren, Datei-Sicherung, SFTP-/rsync-Übertragung, Remote-Aufbewahrung und ein Komplettlauf.
+- **`test_retention_suite.sh`:** von 8 auf 19 Tests erweitert (Nur-DB-Sätze, getrennte Staffel, eingeschränktes `date`, ISO-Kalenderwochen, `BACKUP_LIVE_TIME`, `.bak`, `.defekt`, Vorschau ohne Remote-Ziel, Log-Bereinigung, Leerzeichen im Namen). Test 3 an die neue Definition von „unvollständig“ angepasst.
+- Umgebungsvariable `PHP_DUMP_DRIVER` (`mysqli`/`pdo`) zum Erzwingen eines Treibers im PHP-Dumper (für Tests).
+
+---
+
 ## [2.3.0] - 2026-11-26
 
 ### Hinzugefügt

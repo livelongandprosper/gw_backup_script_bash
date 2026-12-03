@@ -131,12 +131,15 @@ T3_DIR="$TEST_TMP/t3_project"
 mkdir -p "$T3_DIR/proj3" "$T3_DIR/log" "$T3_DIR/status"
 cp "$MAIN_SCRIPT" "$T3_DIR/backup_full_db_files_zip.sh"
 
+# Unvollständig ist ein Satz, wenn Dumps vorhanden sind, aber eine erwartete Datenbank fehlt
+# (ein reiner DB-Satz aus --scope=db oder ein reiner Datei-Satz aus --scope=dateien ist vollständig, siehe Test 9).
 cat << 'EOF' > "$T3_DIR/.env.proj3"
 PROJECT_NAME='proj3'
 PROJEKT_BASIS_DATEINAME='proj3'
 DEFAULT_SCOPE='alles'
-DB_COUNT='1'
+DB_COUNT='2'
 DB_1_NAME='maindb'
+DB_2_NAME='zweitdb'
 SOURCE_FILES_DIR='/tmp'
 RETENTION_MODE='staffel'
 KEEP_DAILY_DAYS=30
@@ -146,15 +149,16 @@ KEEP_MIN_SETS=1
 RETENTION_REMOTE='no'
 EOF
 
-# 1. Neuer vollständiger Satz heute
+# 1. Neuer vollständiger Satz heute (beide Datenbanken + Dateien)
 ts_today="$(date "+%Y-%m-%d_03-00-00")"
 create_synthetic_set "$T3_DIR/proj3" "proj3" "$ts_today" 1 1
+touch "$T3_DIR/proj3/proj3_${ts_today}_zweitdb.sql.zip"
 
-# 2. Unvollständiger Satz vor 2 Tagen (nur DB, ohne files) -> muss behalten werden
+# 2. Unvollständiger Satz vor 2 Tagen (zweite Datenbank fehlt) -> muss behalten werden
 ts_recent="$(date -r $((now_epoch - 2 * 86400)) "+%Y-%m-%d_03-00-00" 2>/dev/null || date -d "@$((now_epoch - 2 * 86400))" "+%Y-%m-%d_03-00-00" 2>/dev/null)"
 create_synthetic_set "$T3_DIR/proj3" "proj3" "$ts_recent" 1 0
 
-# 3. Unvollständiger Satz vor 20 Tagen (nur DB, ohne files) -> muss gelöscht werden (unvollstaendig_alt)
+# 3. Unvollständiger Satz vor 20 Tagen (zweite Datenbank fehlt) -> muss gelöscht werden (unvollstaendig_alt)
 ts_incomp_old="$(date -r $((now_epoch - 20 * 86400)) "+%Y-%m-%d_03-00-00" 2>/dev/null || date -d "@$((now_epoch - 20 * 86400))" "+%Y-%m-%d_03-00-00" 2>/dev/null)"
 create_synthetic_set "$T3_DIR/proj3" "proj3" "$ts_incomp_old" 1 0
 
@@ -350,6 +354,332 @@ EOF
     [ -n "$RETENTION_REMOTE_ERROR" ] || { echo "FAILED: RETENTION_REMOTE_ERROR should be populated"; exit 1; }
 )
 
+echo "OK"
+
+# Hilfsfunktion: Zeitstempel "vor N Tagen, 03:00 Uhr" (GNU und BSD date)
+ts_days_ago() {
+    local e=$((now_epoch - $1 * 86400))
+    date -r "$e" "+%Y-%m-%d_03-00-00" 2>/dev/null || date -d "@$e" "+%Y-%m-%d_03-00-00" 2>/dev/null
+}
+
+# Hilfsfunktion: Aufbewahrung für ein Projekt wirklich ausführen
+apply_local() {
+    (
+        cd "$1"
+        source "$MAIN_SCRIPT" --source-only
+        apply_retention_local "$1/.env.$2" "false" "/dev/null" "true"
+    ) >/dev/null
+}
+
+# Hilfsfunktion: Vorschau (Dry-Run) für ein Projekt in einem Testverzeichnis ausgeben
+dry_run() {
+    cp "$MAIN_SCRIPT" "$1/backup_full_db_files_zip.sh"
+    bash "$1/backup_full_db_files_zip.sh" --retention-dry-run --project="$2"
+}
+
+# Hilfsfunktion: Staffel-Konfiguration schreiben; weitere Zeilen überschreiben die Standardwerte
+staffel_env() {
+    local dir="$1" proj="$2"
+    shift 2
+    mkdir -p "$dir/$proj" "$dir/log" "$dir/status"
+    {
+        echo "PROJECT_NAME='$proj'"
+        echo "PROJEKT_BASIS_DATEINAME='$proj'"
+        echo "DEFAULT_SCOPE='alles'"
+        echo "DB_COUNT='1'"
+        echo "DB_1_NAME='maindb'"
+        echo "SOURCE_FILES_DIR='/tmp'"
+        echo "RETENTION_MODE='staffel'"
+        echo "KEEP_DAILY_DAYS=30"
+        echo "KEEP_WEEKLY_DAYS=90"
+        echo "KEEP_MONTHLY_DAYS=365"
+        echo "KEEP_MIN_SETS=3"
+        echo "RETENTION_REMOTE='no'"
+        local extra
+        for extra in "$@"; do echo "$extra"; done
+    } > "$dir/.env.$proj"
+}
+
+# -------------------------------------------------------------
+# Test 9: Täglich nur Datenbank (--scope=db), wöchentlich alles
+# -------------------------------------------------------------
+echo -n "[Test 9] Tägliche Nur-DB-Sätze + wöchentliche Voll-Sätze ... "
+T9_DIR="$TEST_TMP/t9_project"
+staffel_env "$T9_DIR" "proj9"
+for ((d=0; d<=200; d++)); do
+    if [ $((d % 7)) -eq 0 ]; then
+        create_synthetic_set "$T9_DIR/proj9" "proj9" "$(ts_days_ago "$d")" 1 1
+    else
+        create_synthetic_set "$T9_DIR/proj9" "proj9" "$(ts_days_ago "$d")" 1 0
+    fi
+done
+
+dry9="$(dry_run "$T9_DIR" "proj9")"
+if grep -q "unvollst" <<< "$dry9"; then echo "FAILED: Nur-DB-Sätze werden als unvollständig eingestuft!"; exit 1; fi
+
+apply_local "$T9_DIR" "proj9"
+
+# a) Alle täglichen DB-Sätze der letzten 30 Tage bleiben erhalten (früher: nach 7 Tagen gelöscht)
+for ((d=0; d<=30; d++)); do
+    [ -f "$T9_DIR/proj9/proj9_$(ts_days_ago "$d")_maindb.sql.zip" ] || { echo "FAILED: Täglicher DB-Satz von vor $d Tagen wurde gelöscht!"; exit 1; }
+done
+# b) Die wöchentlichen Datei-Archive der letzten 90 Tage bleiben erhalten (ein DB-Satz darf sie nicht verdrängen)
+for ((d=0; d<=84; d+=7)); do
+    [ -f "$T9_DIR/proj9/proj9_$(ts_days_ago "$d")_files.zip" ] || { echo "FAILED: Wöchentliches Datei-Archiv von vor $d Tagen wurde gelöscht!"; exit 1; }
+done
+# c) Zwischen Tag 31 und 90 wurde ausgedünnt (nicht mehr jeder Tag vorhanden)
+cnt_weekly_range=0
+for ((d=31; d<=90; d++)); do
+    if [ -f "$T9_DIR/proj9/proj9_$(ts_days_ago "$d")_maindb.sql.zip" ]; then cnt_weekly_range=$((cnt_weekly_range + 1)); fi
+done
+[ "$cnt_weekly_range" -lt 30 ] || { echo "FAILED: Im Wochenbereich wurde nicht ausgedünnt ($cnt_weekly_range von 60 Tagen vorhanden)!"; exit 1; }
+[ "$cnt_weekly_range" -ge 8 ] || { echo "FAILED: Im Wochenbereich blieben zu wenige DB-Sätze ($cnt_weekly_range)!"; exit 1; }
+# d) Im Monatsbereich (91-200 Tage) bleibt je Kalendermonat mindestens ein Datei-Archiv und ein DB-Dump
+for ((d=98; d<=196; d+=7)); do
+    ts_m="$(ts_days_ago "$d")"
+    month_m="${ts_m:0:7}"
+    ls "$T9_DIR/proj9/proj9_${month_m}-"*_files.zip >/dev/null 2>&1 || { echo "FAILED: Für Monat $month_m gibt es kein Datei-Archiv mehr!"; exit 1; }
+    ls "$T9_DIR/proj9/proj9_${month_m}-"*_maindb.sql.zip >/dev/null 2>&1 || { echo "FAILED: Für Monat $month_m gibt es keinen DB-Dump mehr!"; exit 1; }
+done
+cnt_monthly_range=0
+for ((d=91; d<=200; d++)); do
+    if [ -f "$T9_DIR/proj9/proj9_$(ts_days_ago "$d")_maindb.sql.zip" ]; then cnt_monthly_range=$((cnt_monthly_range + 1)); fi
+done
+[ "$cnt_monthly_range" -le 10 ] || { echo "FAILED: Im Monatsbereich wurde nicht ausgedünnt ($cnt_monthly_range Sätze)!"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 10: Dauerhaft nur Datenbank - alte Sätze werden trotzdem bereinigt
+# -------------------------------------------------------------
+echo -n "[Test 10] Projekt nur mit DB-Sätzen wird bereinigt (kein endloses Wachstum) ... "
+T10_DIR="$TEST_TMP/t10_project"
+staffel_env "$T10_DIR" "proj10"
+for ((d=0; d<=450; d++)); do
+    create_synthetic_set "$T10_DIR/proj10" "proj10" "$(ts_days_ago "$d")" 1 0
+done
+apply_local "$T10_DIR" "proj10"
+cnt10="$(ls "$T10_DIR/proj10/" | grep -c '_maindb\.sql\.zip$' || true)"
+[ "$cnt10" -lt 60 ] || { echo "FAILED: Es blieben $cnt10 von 451 Nur-DB-Sätzen erhalten - keine Bereinigung!"; exit 1; }
+[ "$cnt10" -ge 40 ] || { echo "FAILED: Es blieben nur $cnt10 Nur-DB-Sätze erhalten - zu viel gelöscht!"; exit 1; }
+[ ! -f "$T10_DIR/proj10/proj10_$(ts_days_ago 440)_maindb.sql.zip" ] || { echo "FAILED: 440 Tage alter Satz wurde nicht gelöscht!"; exit 1; }
+[ -f "$T10_DIR/proj10/proj10_$(ts_days_ago 0)_maindb.sql.zip" ] || { echo "FAILED: Heutiger Satz wurde gelöscht!"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 11: Der jüngste Satz jeder Sicherungsart bleibt immer erhalten
+# -------------------------------------------------------------
+echo -n "[Test 11] Jüngstes Datei-Archiv bleibt trotz vieler neuerer DB-Sätze erhalten ... "
+T11_DIR="$TEST_TMP/t11_project"
+staffel_env "$T11_DIR" "proj11"
+for ((d=0; d<=40; d++)); do
+    create_synthetic_set "$T11_DIR/proj11" "proj11" "$(ts_days_ago "$d")" 1 0
+done
+ts_only_full="$(ts_days_ago 500)"
+create_synthetic_set "$T11_DIR/proj11" "proj11" "$ts_only_full" 1 1
+create_synthetic_set "$T11_DIR/proj11" "proj11" "$(ts_days_ago 520)" 1 1
+apply_local "$T11_DIR" "proj11"
+[ -f "$T11_DIR/proj11/proj11_${ts_only_full}_files.zip" ] || { echo "FAILED: Das einzige (jüngste) Datei-Archiv wurde gelöscht!"; exit 1; }
+[ ! -f "$T11_DIR/proj11/proj11_$(ts_days_ago 520)_files.zip" ] || { echo "FAILED: Älteres, überzähliges Datei-Archiv (520 Tage) wurde nicht gelöscht!"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 12: Nicht lesbares Datum / fehlende date-Funktionen führen nie zum Löschen
+# -------------------------------------------------------------
+echo -n "[Test 12] Unlesbares Datum und eingeschränktes 'date' (z. B. SunOS) ... "
+T12_DIR="$TEST_TMP/t12_project"
+staffel_env "$T12_DIR" "proj12"
+for ((d=0; d<=9; d++)); do
+    create_synthetic_set "$T12_DIR/proj12" "proj12" "$(ts_days_ago "$d")" 1 1
+done
+# Dateiname mit formal passendem, aber unmöglichem Zeitstempel
+create_synthetic_set "$T12_DIR/proj12" "proj12" "2020-13-45_99-99-99" 1 1
+create_synthetic_set "$T12_DIR/proj12" "proj12" "$(ts_days_ago 400)" 1 1
+
+# 'date'-Attrappe: kennt weder -d (GNU) noch -j/-r (BSD), sondern nur reine Formatausgaben
+mkdir -p "$T12_DIR/fakebin"
+real_date="$(command -v date)"
+{
+    echo '#!/bin/bash'
+    echo 'for a in "$@"; do case "$a" in -d|-j|-r|-f|--date*) echo "date: illegal option" >&2; exit 1 ;; esac; done'
+    echo "exec \"$real_date\" \"\$@\""
+} > "$T12_DIR/fakebin/date"
+chmod +x "$T12_DIR/fakebin/date"
+(
+    cd "$T12_DIR"
+    PATH="$T12_DIR/fakebin:$PATH"
+    source "$MAIN_SCRIPT" --source-only
+    apply_retention_local "$T12_DIR/.env.proj12" "false" "/dev/null" "true"
+) >/dev/null
+for ((d=0; d<=9; d++)); do
+    [ -f "$T12_DIR/proj12/proj12_$(ts_days_ago "$d")_files.zip" ] || { echo "FAILED: Frischer Satz (vor $d Tagen) wurde mit eingeschränktem 'date' gelöscht!"; exit 1; }
+done
+[ -f "$T12_DIR/proj12/proj12_2020-13-45_99-99-99_files.zip" ] || { echo "FAILED: Satz mit unlesbarem Datum wurde gelöscht!"; exit 1; }
+[ ! -f "$T12_DIR/proj12/proj12_$(ts_days_ago 400)_files.zip" ] || { echo "FAILED: 400 Tage alter Satz wurde mit eingeschränktem 'date' nicht gelöscht!"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 13: Kalenderberechnung (ISO-Woche, Monat, Alter) ohne externes date
+# -------------------------------------------------------------
+echo -n "[Test 13] ISO-Kalenderwochen und Altersberechnung ... "
+(
+    source "$MAIN_SCRIPT" --source-only >/dev/null
+    check_week() {
+        parse_timestamp_date_info "$1" || true
+        [ "$PARSED_TS_VALID" = "1" ] || { echo "FAILED: $1 gilt als ungültig"; exit 1; }
+        [ "$PARSED_TS_ISO_WEEK" = "$2" ] || { echo "FAILED: $1 -> $PARSED_TS_ISO_WEEK, erwartet $2"; exit 1; }
+        [ "$PARSED_TS_MONTH" = "${1:0:7}" ] || { echo "FAILED: Monat von $1 falsch ($PARSED_TS_MONTH)"; exit 1; }
+    }
+    check_week "2021-01-03_12-00-00" "2020-W53"
+    check_week "2021-01-04_00-00-00" "2021-W01"
+    check_week "2024-12-30_08-15-00" "2025-W01"
+    check_week "2026-01-01_00-00-00" "2026-W01"
+    check_week "2027-01-01_23-59-59" "2026-W53"
+    check_week "2024-02-29_03-00-00" "2024-W09"
+    check_week "2026-12-03_20-00-00" "2026-W49"
+    check_week "2023-01-01_03-00-00" "2022-W52"
+    for bad in "2026-13-01_00-00-00" "2026-00-10_00-00-00" "2026-01-32_00-00-00" "2026-01-01_24-00-00" "kein-datum" ""; do
+        parse_timestamp_date_info "$bad" || true
+        [ "$PARSED_TS_VALID" = "0" ] || { echo "FAILED: '$bad' gilt als gültiger Zeitstempel"; exit 1; }
+    done
+    # Altersberechnung mit fester Bezugszeit (10 Tage und 1 Stunde zurück)
+    ref_epoch="$(date +%s)"
+    past_epoch=$((ref_epoch - 10 * 86400 - 3600))
+    past_ts="$(date -r "$past_epoch" "+%Y-%m-%d_%H-%M-%S" 2>/dev/null || date -d "@$past_epoch" "+%Y-%m-%d_%H-%M-%S")"
+    parse_timestamp_date_info "$past_ts" "$ref_epoch" || true
+    [ "$PARSED_TS_AGE_DAYS" = "10" ] || { echo "FAILED: Alter $PARSED_TS_AGE_DAYS statt 10 Tage"; exit 1; }
+) || exit 1
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 14: Abwärtskompatibilität BACKUP_LIVE_TIME (ohne RETENTION_MODE)
+# -------------------------------------------------------------
+echo -n "[Test 14] Altprojekte mit BACKUP_LIVE_TIME ... "
+T14_DIR="$TEST_TMP/t14_project"
+mkdir -p "$T14_DIR/alt14" "$T14_DIR/alt0" "$T14_DIR/log"
+{
+    echo "PROJEKT_BASIS_DATEINAME='alt14'"
+    echo "DB_COUNT='1'"
+    echo "DB_1_NAME='maindb'"
+    echo "SOURCE_FILES_DIR='/tmp'"
+    echo "BACKUP_LIVE_TIME='14'"
+    echo "KEEP_MIN_SETS=1"
+} > "$T14_DIR/.env.alt14"
+{
+    echo "PROJEKT_BASIS_DATEINAME='alt0'"
+    echo "DB_COUNT='1'"
+    echo "DB_1_NAME='maindb'"
+    echo "SOURCE_FILES_DIR='/tmp'"
+    echo "BACKUP_LIVE_TIME='0'"
+} > "$T14_DIR/.env.alt0"
+for p in alt14 alt0; do
+    create_synthetic_set "$T14_DIR/$p" "$p" "$(ts_days_ago 1)" 1 1
+    create_synthetic_set "$T14_DIR/$p" "$p" "$(ts_days_ago 20)" 1 1
+    create_synthetic_set "$T14_DIR/$p" "$p" "$(ts_days_ago 900)" 1 1
+done
+apply_local "$T14_DIR" "alt14"
+apply_local "$T14_DIR" "alt0"
+[ -f "$T14_DIR/alt14/alt14_$(ts_days_ago 1)_files.zip" ] || { echo "FAILED: BACKUP_LIVE_TIME=14 hat den neuen Satz gelöscht!"; exit 1; }
+[ ! -f "$T14_DIR/alt14/alt14_$(ts_days_ago 20)_files.zip" ] || { echo "FAILED: BACKUP_LIVE_TIME=14 hat den 20 Tage alten Satz nicht gelöscht!"; exit 1; }
+[ ! -f "$T14_DIR/alt14/alt14_$(ts_days_ago 900)_files.zip" ] || { echo "FAILED: BACKUP_LIVE_TIME=14 hat den 900 Tage alten Satz nicht gelöscht!"; exit 1; }
+[ -f "$T14_DIR/alt0/alt0_$(ts_days_ago 900)_files.zip" ] || { echo "FAILED: BACKUP_LIVE_TIME=0 (unbegrenzt) hat gelöscht!"; exit 1; }
+(
+    cd "$T14_DIR"
+    source "$MAIN_SCRIPT" --source-only >/dev/null
+    RETENTION_MODE=''; BACKUP_LIVE_TIME='14'; KEEP_DAILY_DAYS=''
+    resolve_retention_settings
+    { [ "$RET_MODE" = "tage" ] && [ "$RET_DAILY" = "14" ]; } || { echo "FAILED: BACKUP_LIVE_TIME=14 -> Modus '$RET_MODE', Tage '$RET_DAILY'"; exit 1; }
+    RETENTION_MODE='unsinn'
+    resolve_retention_settings
+    [ "$RET_MODE" = "aus" ] || { echo "FAILED: Unbekannter Modus muss als 'aus' behandelt werden (ist '$RET_MODE')"; exit 1; }
+) || exit 1
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 15: .bak-Sicherung der Konvertierung ist kein Projekt
+# -------------------------------------------------------------
+echo -n "[Test 15] .env.<projekt>.bak wird nicht als Projekt behandelt ... "
+found15="$(
+    cd "$T6_DIR"
+    cp "$MAIN_SCRIPT" "$T6_DIR/backup_full_db_files_zip.sh"
+    source "$T6_DIR/backup_full_db_files_zip.sh" --source-only >/dev/null
+    refresh_env_files
+    for f in "${env_files[@]}"; do project_name_from_env_file "$f"; done | tr '\n' ' '
+)"
+[ "$found15" = "tage_zu_staffel " ] || { echo "FAILED: Erkannte Projekte: '$found15' (erwartet nur 'tage_zu_staffel')"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 16: Als defekt markierte Dateien zählen nicht und werden nach 7 Tagen entfernt
+# -------------------------------------------------------------
+echo -n "[Test 16] Behandlung von .defekt-Dateien ... "
+T16_DIR="$TEST_TMP/t16_project"
+staffel_env "$T16_DIR" "proj16" "KEEP_MIN_SETS=1"
+create_synthetic_set "$T16_DIR/proj16" "proj16" "$(ts_days_ago 0)" 1 1
+touch "$T16_DIR/proj16/proj16_$(ts_days_ago 2)_files.zip.defekt"
+touch "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_files.zip.defekt"
+touch "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_maindb.sql.zip.defekt"
+touch "$T16_DIR/proj16/fremd_$(ts_days_ago 10)_files.zip.defekt"
+dry16="$(dry_run "$T16_DIR" "proj16")"
+[ "$(grep -c '^lokal ' <<< "$dry16" || true)" = "1" ] || { echo "FAILED: .defekt-Dateien zählen in der Vorschau als Satz!"; exit 1; }
+[ -f "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_files.zip.defekt" ] || { echo "FAILED: Dry-Run hat eine .defekt-Datei gelöscht!"; exit 1; }
+apply_local "$T16_DIR" "proj16"
+[ -f "$T16_DIR/proj16/proj16_$(ts_days_ago 2)_files.zip.defekt" ] || { echo "FAILED: 2 Tage alte .defekt-Datei wurde gelöscht!"; exit 1; }
+[ ! -f "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_files.zip.defekt" ] || { echo "FAILED: 10 Tage alte .defekt-Datei wurde nicht entfernt!"; exit 1; }
+[ ! -f "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_maindb.sql.zip.defekt" ] || { echo "FAILED: 10 Tage alter defekter Dump wurde nicht entfernt!"; exit 1; }
+[ -f "$T16_DIR/proj16/fremd_$(ts_days_ago 10)_files.zip.defekt" ] || { echo "FAILED: .defekt-Datei eines anderen Projekts wurde gelöscht!"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 17: Vorschau ohne Remote-Ziel zeigt keine "remote"-Zeilen
+# -------------------------------------------------------------
+echo -n "[Test 17] Dry-Run ohne Remote-Ziel ... "
+T17_DIR="$TEST_TMP/t17_project"
+staffel_env "$T17_DIR" "proj17" "RETENTION_REMOTE='yes'"
+for ((d=0; d<=5; d++)); do
+    create_synthetic_set "$T17_DIR/proj17" "proj17" "$(ts_days_ago "$d")" 1 1
+done
+dry17="$(dry_run "$T17_DIR" "proj17")"
+[ "$(grep -c '^lokal ' <<< "$dry17" || true)" = "6" ] || { echo "FAILED: Vorschau zeigt nicht 6 lokale Sätze!"; exit 1; }
+if grep -q '^remote ' <<< "$dry17"; then echo "FAILED: Vorschau zeigt lokale Sätze als 'remote', obwohl kein Remote-Ziel konfiguriert ist!"; exit 1; fi
+if grep -q 'Zusammenfassung remote' <<< "$dry17"; then echo "FAILED: Remote-Zusammenfassung ohne Remote-Ziel!"; exit 1; fi
+[ -f "$T17_DIR/proj17/proj17_$(ts_days_ago 5)_files.zip" ] || { echo "FAILED: Dry-Run hat Dateien gelöscht!"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 18: Log-Bereinigung trifft nur die Logs des eigenen Projekts
+# -------------------------------------------------------------
+echo -n "[Test 18] Log-Bereinigung mit ähnlichen Projektnamen ... "
+T18_DIR="$TEST_TMP/t18_project"
+staffel_env "$T18_DIR" "kunde"
+create_synthetic_set "$T18_DIR/kunde" "kunde" "$(ts_days_ago 0)" 1 1
+touch "$T18_DIR/log/kunde_$(ts_days_ago 100).log"
+touch "$T18_DIR/log/kunde_$(ts_days_ago 5).log"
+touch "$T18_DIR/log/kunde_alt_$(ts_days_ago 100).log"
+touch "$T18_DIR/log/kunde_notizen.log"
+(
+    cd "$T18_DIR"
+    cp "$MAIN_SCRIPT" "$T18_DIR/backup_full_db_files_zip.sh"
+    source "$T18_DIR/backup_full_db_files_zip.sh" --source-only
+    apply_retention_local "$T18_DIR/.env.kunde" "false" "/dev/null" "true"
+) >/dev/null
+[ ! -f "$T18_DIR/log/kunde_$(ts_days_ago 100).log" ] || { echo "FAILED: 100 Tage altes Log wurde nicht gelöscht!"; exit 1; }
+[ -f "$T18_DIR/log/kunde_$(ts_days_ago 5).log" ] || { echo "FAILED: 5 Tage altes Log wurde gelöscht!"; exit 1; }
+[ -f "$T18_DIR/log/kunde_alt_$(ts_days_ago 100).log" ] || { echo "FAILED: Log des Projekts 'kunde_alt' wurde gelöscht!"; exit 1; }
+[ -f "$T18_DIR/log/kunde_notizen.log" ] || { echo "FAILED: Fremde Log-Datei wurde gelöscht!"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 19: Dateinamen mit Leerzeichen (Datenbankname) werden korrekt gruppiert und gelöscht
+# -------------------------------------------------------------
+echo -n "[Test 19] Datenbankname mit Leerzeichen ... "
+T19_DIR="$TEST_TMP/t19_project"
+staffel_env "$T19_DIR" "proj19" "DB_1_NAME='meine db'" "RETENTION_MODE='tage'" "KEEP_DAILY_DAYS=14" "KEEP_MIN_SETS=1"
+touch "$T19_DIR/proj19/proj19_$(ts_days_ago 1)_meine db.sql.zip" "$T19_DIR/proj19/proj19_$(ts_days_ago 1)_files.zip"
+touch "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_meine db.sql.zip" "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_files.zip"
+apply_local "$T19_DIR" "proj19"
+[ -f "$T19_DIR/proj19/proj19_$(ts_days_ago 1)_meine db.sql.zip" ] || { echo "FAILED: Neuer Dump mit Leerzeichen im Namen wurde gelöscht!"; exit 1; }
+[ ! -f "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_meine db.sql.zip" ] || { echo "FAILED: Alter Dump mit Leerzeichen im Namen wurde nicht gelöscht!"; exit 1; }
+[ ! -f "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_files.zip" ] || { echo "FAILED: Altes Datei-Archiv wurde nicht gelöscht!"; exit 1; }
 echo "OK"
 
 echo "======================================"

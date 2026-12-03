@@ -59,6 +59,13 @@ Fertig! Danach können Backups und Updates jederzeit interaktiv per Menü oder a
   - Datenbankdumps werden auf mysqldump-Kopfzeile, `-- Dump completed`-Abschluss und WordPress-Tabellen (`<prefix>options`, `<prefix>posts`) geprüft
   - Dateigröße wird mit dem vorherigen Backup verglichen (> 30 % Abweichung erzeugt eine Warnung)
   - die Prüfung läuft VOR einem optionalen Löschen nach Übertragung (`DELETE_IF_TRANSMITTED`)
+  - schlägt die Prüfung fehl, erhält die Datei die Endung `.defekt`: sie zählt nicht als Backup, wird nicht übertragen und nach 7 Tagen entfernt
+- **Aufbewahrung (Retention) nach Sicherungsart**:
+  - ein Satz ist vollständig, wenn er einem Sicherungsumfang entspricht: `alles`, `db` (alle Datenbanken) oder `dateien`; unvollständig ist er nur, wenn eine erwartete Datenbank fehlt
+  - in der Wochen- und Monatsstaffel bleibt je Zeitraum der jüngste Satz mit Datenbank(en) **und** der jüngste Satz mit Datei-Archiv erhalten (wichtig bei täglich `--scope=db` und wöchentlich `alles`)
+  - Sätze mit nicht lesbarem Datum werden nie gelöscht; die Altersberechnung benötigt kein GNU-/BSD-spezifisches `date`
+  - Altprojekte ohne `RETENTION_MODE`: `BACKUP_LIVE_TIME > 0` wirkt wie `RETENTION_MODE='tage'`, sonst `aus`
+- **Schutz vor parallelen Läufen**: je Projekt eine Sperre (`.<basisname>.backup.lock`); ein zweiter Lauf desselben Projekts endet mit Exit-Code `2`, verwaiste Sperren werden automatisch übernommen
 - **Healthchecks.io Alarmierung**:
   - optionaler Ping bei Start (`<url>/start`) und bei Beendigung (`<url>/<exitcode>`) an `HEALTHCHECK_URL`
   - pro Kunde/Projekt ein eigener Check in Healthchecks.io (Ausführungszeitraum passend zum Cronjob, z.B. täglich mit 1 Tag Gnadenfrist)
@@ -70,10 +77,14 @@ Fertig! Danach können Backups und Updates jederzeit interaktiv per Menü oder a
 - **Maschinenlesbarer Status & CLI-JSON**:
   - nach jedem Lauf wird `status/<PROJEKT>.last.json` geschrieben
   - `--json` gibt den Status als reines JSON auf `stdout` aus (restliche Ausgaben auf `stderr`)
-- **Optionaler Quiet-Modus**: `--quiet` / `-q` gibt nur Fehler und die Zusammenfassung aus
+- **Optionaler Quiet-Modus**: `--quiet` / `-q` gibt nur Fehler und eine einzeilige Zusammenfassung aus
 - pro Lauf frei wählbar: alle Projekte oder nur ein bestimmtes, und alles/nur Datenbank(en)/nur Dateien
 - Backup-Dateien werden in ein Projekt-Verzeichnis gespeichert
 - Speichern der Backup-Dateien via sftp oder rsync möglich
+    - per sftp werden nur Dateien übertragen, die auf dem Zielserver fehlen oder dort unvollständig sind (Vergleich von Name und Größe)
+    - sind sftp und rsync konfiguriert, gilt die Aufbewahrung auf beiden Zielen
+- liegt der Skriptordner innerhalb des gesicherten Website-Ordners, werden die Backup-, Log- und Statusordner des Skripts automatisch vom Datei-ZIP ausgeschlossen
+- `DB_<n>_HOST` versteht `host`, `host:port` und `host:/pfad/zum/mysql.sock`
 - Jeder backup-Vorgang wird in einer Log-Datei dokumentiert
 - eine gesicherte Datenbank kann interaktiv wieder eingespielt werden (`--restore`)
 - beim Einrichten eines Projekts kann optional die Größe des zu sichernden Datenordners angezeigt werden
@@ -233,6 +244,9 @@ Verfügung, die auch weiterhin ohne Menü direkt funktionieren:
 ./backup_full_db_files_zip.sh --scope=dateien           # nur Dateien (Projekt ggf. interaktiv wählen)
 ```
 
+Dateien wie `.env.<name>.bak`, `.env.<name>.orig` oder `.env.<name>.tmp.<pid>` sind keine Projekte
+und werden bei `--project=alle` nicht gesichert.
+
 Wird `--project=<name>` mit einem noch unbekannten Namen angegeben, startet
 automatisch der Setup-Assistent für dieses neue Projekt. Fehlt der `--scope`-Parameter
 und ist im Projekt kein `DEFAULT_SCOPE` hinterlegt, wird interaktiv danach gefragt
@@ -251,9 +265,9 @@ Das Skript fragt (falls das Projekt mehr als eine Datenbank hat) nach der
 gewünschten Datenbank, schlägt automatisch gefundene Backup-Dateien im
 Projekt-Verzeichnis zur Auswahl vor (`.sql` und `.sql.zip`, alternativ ist auch
 die manuelle Angabe eines Pfads möglich) und entpackt gezippte Backups bei
-Bedarf automatisch. Vor dem eigentlichen Import mit `mysql` muss der Vorgang
+Bedarf automatisch. Vor dem eigentlichen Import mit `mysql` (bzw. `mariadb`) muss der Vorgang
 noch einmal ausdrücklich mit `ja` bestätigt werden, da die Zieldatenbank dabei
-überschrieben wird. `--restore` funktioniert immer nur für ein einzelnes
+überschrieben wird. Eine leere oder ungültige Auswahl bricht den Vorgang ab. `--restore` funktioniert immer nur für ein einzelnes
 Projekt (kein `--project=alle`).
 
 ### Größe des Datenordners anzeigen ###
@@ -307,9 +321,30 @@ Das Skript ist so konzipiert, dass es sowohl **außerhalb des Webroots** (empfoh
    - Exit-Codes von `mysqldump`/`mariadb-dump` und `zip` werden explizit geprüft. Sollte ein Dump fehlschlagen, wird der Vorgang abgebrochen und keine unvollständige oder leere Backup-Datei erstellt.
    - Standardmäßig werden Tabellenstrukturen, Daten, Routines (`--routines`), Triggers (`--triggers`), `--quick`, `--max_allowed_packet=512M` und `--default-character-set=utf8mb4` verwendet.
    - Kompatibilität mit MySQL 8.0 und Managed Cloud DBs wird automatisch sichergestellt (`--column-statistics=0` und `--set-gtid-purged=OFF`, sofern vom Client unterstützt).
-   - `DEFINER`-Deklarationen werden automatisch und portabel bereinigt (`CURRENT_USER`), um Restores auf anderen Servern zu vereinfachen.
+   - `DEFINER`-Deklarationen werden automatisch und portabel bereinigt (`CURRENT_USER`), um Restores auf anderen Servern zu vereinfachen. Bearbeitet werden nur Strukturzeilen, Inhalte in den Daten bleiben unverändert.
+   - Der PHP-Dumper sichert Tabellen, Daten und Views (Binärdaten als Hex-Literal). Trigger, Routinen und Events sichert er **nicht** – dafür wird `mysqldump`/`mariadb-dump` benötigt.
 5. **Robustes Dateihandling & Bereinigung:**
    - Archivierung via `zip -y` (symbolische Links werden als Symlinks erhalten und führen nicht zu Endlosschleifen oder doppeltem Packen).
    - Umfassende Standard-Ausschlüsse für WordPress (Caches, BackWPup-, UpdraftPlus-, Duplicator-, WPvivid-, WP-STAGING-, Ai1wm-, BackupBuddy-/Solid-Backups-, Backuply-, BoldGrid-, WP-Time-Capsule-, Backup-Guard- und BackUpWordPress-Archive, Debug-/Error-Logs, Wordfence-Logs, `.DS_Store`, `node_modules`).
    - Dateilisten für sftp werden sicher per Shell-Globbing verarbeitet (kein fehleranfälliges `ls`-Parsing bei Leer- oder Sonderzeichen).
    - Bereinigungen nach erfolgreicher Übertragung (`DELETE_IF_TRANSMITTED`) sowie die Aufbewahrungsbereinigung (`RETENTION_MODE` / `staffel` / `tage`) erfolgen gezielt unter Ausschluss der Schutzdateien (`.htaccess`).
+
+### Tests ###
+
+```
+./test_retention_suite.sh     # Aufbewahrung (19 Tests, benötigt weder Datenbank noch Netzwerk)
+./test_backup_suite.sh        # Backup, Restore, Selbstprüfung, Sperren, SFTP/rsync (31 Tests)
+```
+
+`test_backup_suite.sh` legt eine eigene Testdatenbank `backuptest_<pid>` an, sichert sie mit jedem
+Dump-Verfahren, spielt sie über `--restore` wieder ein und vergleicht Prüfsummen. Die Datenbank wird
+am Ende gelöscht. Zugangsdaten (Standard: `root`/`root` auf `localhost`):
+
+```
+TEST_DB_HOST=127.0.0.1:8889 TEST_DB_USER=root TEST_DB_PASSWORD=root ./test_backup_suite.sh
+./test_backup_suite.sh roundtrip      # nur Tests, deren Name "roundtrip" enthält
+```
+
+Für die Übertragungstests startet die Suite einen privaten `sshd` auf `127.0.0.1` (ohne root-Rechte).
+Fehlt eine Voraussetzung (Datenbank, `php`, `sshd`, `rsync`), werden die betroffenen Tests
+übersprungen und am Ende einzeln aufgelistet.

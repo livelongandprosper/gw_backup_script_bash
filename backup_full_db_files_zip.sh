@@ -28,7 +28,7 @@ before=$(date +%s)
 
 ###
 # BackupScript zum Backup von Websites
-# Version: 2.2.0
+# Version: 2.3.1
 #
 # - Dateien einer Website
 # - - optional können Dateien ausgeschlossen werden (SOURCE_FILES_DIR_IGNORE)
@@ -271,7 +271,7 @@ function is_valid_project_selection() {
 
 function reset_project_config_variables() {
     local config_var
-    for config_var in PROJECT_NAME PROJEKT_BASIS_DATEINAME DEFAULT_SCOPE DB_COUNT MYSQLDUMP_BIN SOURCE_FILES_DIR SFTP_HOST SFTP_PORT SFTP_KEY SFTP_PASSWORD SFTP_USER SFTP_DIRECTORY SFTP_PATH_TO_SSH_BINARY RSYNC_HOST RSYNC_PORT RSYNC_USER RSYNC_DIRECTORY RSYNC_KEY RSYNC_PASSWORD RETENTION_MODE KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS KEEP_MIN_SETS RETENTION_REMOTE DELETE_IF_TRANSMITTED HEALTHCHECK_URL STATUS_EMAIL_ADDRESS ALERT_EMAIL_ADDRESS; do
+    for config_var in PROJECT_NAME PROJEKT_BASIS_DATEINAME DEFAULT_SCOPE DB_COUNT MYSQLDUMP_BIN SOURCE_FILES_DIR SFTP_HOST SFTP_PORT SFTP_KEY SFTP_PASSWORD SFTP_USER SFTP_DIRECTORY SFTP_PATH_TO_SSH_BINARY RSYNC_HOST RSYNC_PORT RSYNC_USER RSYNC_DIRECTORY RSYNC_KEY RSYNC_PASSWORD RETENTION_MODE KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS KEEP_MIN_SETS RETENTION_REMOTE BACKUP_LIVE_TIME DELETE_IF_TRANSMITTED HEALTHCHECK_URL STATUS_EMAIL_ADDRESS ALERT_EMAIL_ADDRESS; do
         printf -v "$config_var" '%s' ''
     done
     unset SOURCE_FILES_DIR_IGNORE
@@ -331,6 +331,286 @@ function normalize_nonnegative_integer() {
     fi
 }
 
+# Prüft, ob eine Datei nach dem Muster .env.<name> eine echte Projekt-Konfiguration ist.
+# Sicherungskopien und temporäre Dateien (.bak, .orig, .tmp.<pid>, Editor-Reste) sowie
+# die Beispieldatei .env.example sind KEINE Projekte und dürfen nie als solche gesichert werden.
+function is_project_env_file() {
+    local file_basename
+    file_basename="$(basename "$1")"
+    case "$file_basename" in
+        .env.example) return 1 ;;
+        .env.*.bak|.env.*.bak.*|.env.*.orig|.env.*.save|.env.*.old|.env.*.swp|.env.*.swo|.env.*~) return 1 ;;
+        .env.*.tmp|.env.*.tmp.*) return 1 ;;
+        .env.?*) return 0 ;;
+    esac
+    return 1
+}
+
+# Zerlegt eine DB-Host-Angabe im WordPress-Stil in Host, Port und Socket.
+# Unterstützt: "host", "host:3307", "localhost:/pfad/zum/mysql.sock", ":/pfad/zum/mysql.sock"
+# Rückgabe via globale Variablen:
+#   DB_CONN_HOST, DB_CONN_PORT (leer = Standard), DB_CONN_SOCKET (leer = keiner)
+#   DB_CONN_ARGS (Array mit den passenden Client-Argumenten für mysql/mysqldump)
+function parse_db_host() {
+    local raw="$1"
+    DB_CONN_HOST="$raw"
+    DB_CONN_PORT=""
+    DB_CONN_SOCKET=""
+
+    if [[ "$raw" == *:* ]]; then
+        local host_part="${raw%%:*}"
+        local rest_part="${raw#*:}"
+        if [[ "$rest_part" == /* ]]; then
+            DB_CONN_SOCKET="$rest_part"
+            DB_CONN_HOST="${host_part:-localhost}"
+        elif [[ "$rest_part" =~ ^[0-9]+$ ]]; then
+            DB_CONN_PORT="$rest_part"
+            DB_CONN_HOST="$host_part"
+        elif [ -z "$rest_part" ]; then
+            DB_CONN_HOST="$host_part"
+        fi
+    fi
+    [ -z "$DB_CONN_HOST" ] && DB_CONN_HOST="localhost"
+
+    DB_CONN_ARGS=("-h$DB_CONN_HOST")
+    if [ -n "$DB_CONN_SOCKET" ]; then
+        DB_CONN_ARGS+=("-S$DB_CONN_SOCKET")
+    elif [ -n "$DB_CONN_PORT" ]; then
+        DB_CONN_ARGS+=("-P$DB_CONN_PORT")
+    fi
+}
+
+# Ermittelt die wirksamen Aufbewahrungseinstellungen aus den aktuell geladenen .env-Variablen.
+# Rückgabe via globale Variablen: RET_MODE, RET_DAILY, RET_WEEKLY, RET_MONTHLY, RET_MIN
+# Abwärtskompatibilität: Projekte ohne RETENTION_MODE fallen auf 'tage' zurück, wenn das alte
+# BACKUP_LIVE_TIME > 0 gesetzt ist, sonst auf 'aus'. Unbekannte Modi werden sicherheitshalber als 'aus' behandelt.
+function resolve_retention_settings() {
+    RET_MODE="${RETENTION_MODE:-}"
+    RET_DAILY="$(normalize_nonnegative_integer "${KEEP_DAILY_DAYS:-}" 30)"
+    RET_WEEKLY="$(normalize_nonnegative_integer "${KEEP_WEEKLY_DAYS:-}" 90)"
+    RET_MONTHLY="$(normalize_nonnegative_integer "${KEEP_MONTHLY_DAYS:-}" 365)"
+    RET_MIN="$(normalize_nonnegative_integer "${KEEP_MIN_SETS:-}" 3)"
+
+    if [ -z "$RET_MODE" ]; then
+        if [[ "${BACKUP_LIVE_TIME:-}" =~ ^[0-9]+$ ]] && [ "$((10#${BACKUP_LIVE_TIME}))" -gt 0 ]; then
+            RET_MODE="tage"
+            [ -z "${KEEP_DAILY_DAYS:-}" ] && RET_DAILY="$((10#${BACKUP_LIVE_TIME}))"
+        else
+            RET_MODE="aus"
+        fi
+    fi
+
+    case "$RET_MODE" in
+        staffel|tage|aus) ;;
+        *) RET_MODE="aus" ;;
+    esac
+}
+
+# Ermittelt den passenden Wert für StrictHostKeyChecking (Rückgabe via globale Variable SSH_HOSTKEY_MODE).
+# 'accept-new' gibt es erst ab OpenSSH 7.6. Auf älteren Systemen wird dasselbe Verhalten nachgebildet:
+# ein noch unbekannter Host-Key wird einmalig per ssh-keyscan in known_hosts eingetragen, danach gilt 'yes'.
+SSH_ACCEPT_NEW_SUPPORTED=""
+SSH_HOSTKEY_MODE="yes"
+function ssh_hostkey_checking_mode() {
+    local host="$1"
+    local port="${2:-22}"
+    local ssh_bin="${3:-}"
+    [ -n "$ssh_bin" ] && [ -x "$ssh_bin" ] || ssh_bin="$(command -v ssh 2>/dev/null)"
+
+    if [ -z "$SSH_ACCEPT_NEW_SUPPORTED" ]; then
+        if [ -n "$ssh_bin" ] && "$ssh_bin" -o StrictHostKeyChecking=accept-new -G localhost >/dev/null 2>&1; then
+            SSH_ACCEPT_NEW_SUPPORTED="yes"
+        else
+            SSH_ACCEPT_NEW_SUPPORTED="no"
+        fi
+    fi
+
+    if [ "$SSH_ACCEPT_NEW_SUPPORTED" = "yes" ]; then
+        SSH_HOSTKEY_MODE="accept-new"
+        return 0
+    fi
+
+    if [ -n "$host" ] && command -v ssh-keygen >/dev/null 2>&1 && command -v ssh-keyscan >/dev/null 2>&1; then
+        local lookup="$host"
+        [ "$port" != "22" ] && lookup="[$host]:$port"
+        if ! ssh-keygen -F "$lookup" >/dev/null 2>&1; then
+            mkdir -p "$HOME/.ssh" 2>/dev/null && chmod 700 "$HOME/.ssh" 2>/dev/null
+            ssh-keyscan -T 10 -p "$port" "$host" >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
+        fi
+    fi
+    SSH_HOSTKEY_MODE="yes"
+}
+
+# Baut die gemeinsamen SSH-Optionen für sftp (-o ...) auf. Rückgabe via globales Array SSH_COMMON_OPTS.
+# Enthält Port, Timeouts (auch gegen hängende Übertragungen), Host-Key-Prüfung und die Authentifizierungsart.
+function build_ssh_common_opts() {
+    local host="$1"
+    local port="${2:-22}"
+    local key="${3:-}"
+    local password="${4:-}"
+    local ssh_bin="${5:-}"
+
+    ssh_hostkey_checking_mode "$host" "$port" "$ssh_bin"
+    SSH_COMMON_OPTS=(
+        -o "Port=$port"
+        -o "ConnectTimeout=15"
+        -o "ServerAliveInterval=30"
+        -o "ServerAliveCountMax=4"
+        -o "StrictHostKeyChecking=$SSH_HOSTKEY_MODE"
+    )
+    if [ -n "$key" ]; then
+        SSH_COMMON_OPTS+=(-o "PubkeyAuthentication=yes" -o "IdentityFile=$key")
+        if [ -n "$password" ]; then
+            SSH_COMMON_OPTS+=(-o "BatchMode=no")
+        else
+            SSH_COMMON_OPTS+=(-o "BatchMode=yes")
+        fi
+    elif [ -n "$password" ]; then
+        SSH_COMMON_OPTS+=(-o "BatchMode=no" -o "PubkeyAuthentication=no" -o "NumberOfPasswordPrompts=1")
+    else
+        SSH_COMMON_OPTS+=(-o "BatchMode=yes")
+    fi
+}
+
+# Baut das ssh-Kommando für rsync (-e "...") auf. Rückgabe via globale Variable RSYNC_SSH_CMD.
+function build_rsync_ssh_cmd() {
+    local host="$1"
+    local port="${2:-22}"
+    local key="${3:-}"
+    local password="${4:-}"
+
+    ssh_hostkey_checking_mode "$host" "$port"
+    RSYNC_SSH_CMD="ssh -p $port -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=$SSH_HOSTKEY_MODE"
+    if [ -n "$key" ]; then
+        RSYNC_SSH_CMD="$RSYNC_SSH_CMD -i '$key' -o PubkeyAuthentication=yes"
+        [ -z "$password" ] && RSYNC_SSH_CMD="$RSYNC_SSH_CMD -o BatchMode=yes"
+    elif [ -n "$password" ]; then
+        RSYNC_SSH_CMD="$RSYNC_SSH_CMD -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1"
+    else
+        RSYNC_SSH_CMD="$RSYNC_SSH_CMD -o BatchMode=yes"
+    fi
+}
+
+# Listet die Dateien eines Remote-Verzeichnisses per SFTP auf.
+# Parameter: host port user key password directory ssh_bin
+# Rückgabe via globale Arrays SFTP_LIST_NAMES / SFTP_LIST_SIZES sowie SFTP_LIST_OUTPUT (Rohausgabe)
+# Rückgabewert: Exit-Status von sftp (0 = Liste gültig)
+function sftp_list_remote_files() {
+    local host="$1"
+    local port="${2:-22}"
+    local user="$3"
+    local key="${4:-}"
+    local password="${5:-}"
+    local directory="${6:-}"
+    local ssh_bin="${7:-}"
+
+    SFTP_LIST_NAMES=()
+    SFTP_LIST_SIZES=()
+    SFTP_LIST_OUTPUT=""
+
+    local ls_batch
+    ls_batch="$(mktemp 2>/dev/null || mktemp -t 'sftpls')" || return 1
+    chmod 600 "$ls_batch" 2>/dev/null || true
+    register_temp_file "$ls_batch"
+    if [ -n "$directory" ]; then
+        printf 'cd "%s"\n' "$directory" > "$ls_batch"
+    else
+        : > "$ls_batch"
+    fi
+    printf 'ls -l\nexit\n' >> "$ls_batch"
+
+    build_ssh_common_opts "$host" "$port" "$key" "$password" "$ssh_bin"
+
+    local ls_rc=0
+    if [ -n "$password" ]; then
+        SFTP_LIST_OUTPUT=$(run_with_ssh_password "$password" sftp ${ssh_bin:+-S "$ssh_bin"} "${SSH_COMMON_OPTS[@]}" -b "$ls_batch" "$user@$host" 2>&1) || ls_rc=$?
+    else
+        SFTP_LIST_OUTPUT=$(sftp ${ssh_bin:+-S "$ssh_bin"} "${SSH_COMMON_OPTS[@]}" -b "$ls_batch" "$user@$host" 2>&1) || ls_rc=$?
+    fi
+    rm -f "$ls_batch"
+    [ "$ls_rc" -ne 0 ] && return "$ls_rc"
+
+    local line
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[-l] ]] || continue
+        local f_size
+        local f_name
+        f_size=$(awk '{print $5}' <<< "$line")
+        f_name=$(awk '{for(i=9;i<=NF;++i) printf "%s%s", $i, (i==NF?"":" ")}' <<< "$line")
+        [ -z "$f_name" ] && continue
+        [[ "$f_size" =~ ^[0-9]+$ ]] || f_size=0
+        SFTP_LIST_NAMES+=("$f_name")
+        SFTP_LIST_SIZES+=("$f_size")
+    done <<< "$SFTP_LIST_OUTPUT"
+    return 0
+}
+
+# Temporäre Dateien und Projekt-Sperren, die beim Beenden (auch bei Abbruch) aufgeräumt werden
+BACKUP_TEMP_FILES=()
+BACKUP_ACTIVE_LOCKS=()
+
+function register_temp_file() {
+    BACKUP_TEMP_FILES+=("$1")
+}
+
+# Sperrt ein Projekt gegen parallele Läufe (z. B. Cronjob + manueller Start oder überlappende Cron-Läufe).
+# Die Sperre ist ein Verzeichnis (atomar per mkdir) mit der PID des Besitzers; verwaiste Sperren
+# (Prozess existiert nicht mehr) werden automatisch übernommen.
+# Rückgabewert: 0 = Sperre erhalten, 1 = Projekt wird gerade von einem anderen Lauf gesichert
+function acquire_project_lock() {
+    local basis="$1"
+    local lock_dir="$basename/.${basis}.backup.lock"
+    local attempt
+    for attempt in 1 2; do
+        if mkdir "$lock_dir" 2>/dev/null; then
+            echo "$$" > "$lock_dir/pid.lock"
+            BACKUP_ACTIVE_LOCKS+=("$lock_dir")
+            return 0
+        fi
+        local lock_pid=""
+        lock_pid="$(cat "$lock_dir/pid.lock" 2>/dev/null || true)"
+        if [[ "$lock_pid" =~ ^[0-9]+$ ]] && kill -0 "$lock_pid" 2>/dev/null; then
+            PROJECT_LOCK_HOLDER_PID="$lock_pid"
+            return 1
+        fi
+        # Verwaiste Sperre entfernen und erneut versuchen
+        rm -f "$lock_dir/pid.lock" 2>/dev/null
+        rmdir "$lock_dir" 2>/dev/null || true
+    done
+    PROJECT_LOCK_HOLDER_PID=""
+    return 1
+}
+
+function release_project_lock() {
+    local basis="$1"
+    local lock_dir="$basename/.${basis}.backup.lock"
+    local remaining=()
+    local l
+    for l in ${BACKUP_ACTIVE_LOCKS[@]+"${BACKUP_ACTIVE_LOCKS[@]}"}; do
+        if [ "$l" = "$lock_dir" ]; then
+            rm -f "$l/pid.lock" 2>/dev/null
+            rmdir "$l" 2>/dev/null || true
+        else
+            remaining+=("$l")
+        fi
+    done
+    BACKUP_ACTIVE_LOCKS=(${remaining[@]+"${remaining[@]}"})
+}
+
+# Räumt beim Beenden des Skripts temporäre Dateien und eigene Sperren auf (per trap EXIT)
+function cleanup_on_exit() {
+    local item
+    for item in ${BACKUP_TEMP_FILES[@]+"${BACKUP_TEMP_FILES[@]}"}; do
+        [ -n "$item" ] && rm -f "$item" 2>/dev/null
+    done
+    for item in ${BACKUP_ACTIVE_LOCKS[@]+"${BACKUP_ACTIVE_LOCKS[@]}"}; do
+        rm -f "$item/pid.lock" 2>/dev/null
+        rmdir "$item" 2>/dev/null || true
+    done
+    BACKUP_TEMP_FILES=()
+    BACKUP_ACTIVE_LOCKS=()
+}
+
 # Formatiert Byte-Werte lesbar (z.B. "142.50 MB", "1.20 GB")
 function format_bytes_human() {
     local b="${1:-0}"
@@ -359,7 +639,7 @@ function parse_backup_filename() {
     local filename="$1"
     local project_basis="$2"
 
-    filename="$(basename "$filename")"
+    filename="${filename##*/}"
     PARSED_BACKUP_VALID=0
     PARSED_BACKUP_TS=""
     PARSED_BACKUP_TYPE=""
@@ -401,43 +681,113 @@ function parse_backup_filename() {
     return 1
 }
 
-# Ermittelt Portabel (macOS & Linux) Epoch, Alter in Tagen, ISO-Woche und Monat eines Zeitstempels
+# Berechnet die Tage seit 1970-01-01 für ein Kalenderdatum rein in Bash (ohne externes date-Kommando)
+# Rückgabe via globale Variable DAYS_FROM_CIVIL_RESULT
+function days_from_civil() {
+    local y=$((10#$1))
+    local m=$((10#$2))
+    local d=$((10#$3))
+    [ "$m" -le 2 ] && y=$((y - 1))
+    local era=$(( (y >= 0 ? y : y - 399) / 400 ))
+    local yoe=$(( y - era * 400 ))
+    local mp=$(( (m + 9) % 12 ))
+    local doy=$(( (153 * mp + 2) / 5 + d - 1 ))
+    local doe=$(( yoe * 365 + yoe / 4 - yoe / 100 + doy ))
+    DAYS_FROM_CIVIL_RESULT=$(( era * 146097 + doe - 719468 ))
+}
+
+# Wandelt einen Zeitstempel YYYY-MM-DD_HH-MM-SS in "naive" Sekunden um (lokale Uhrzeit ohne Zeitzonenbezug)
+# Rückgabe via globale Variablen NAIVE_TS_SECONDS und NAIVE_TS_DAYS; Rückgabewert 1 bei ungültigem Zeitstempel
+function naive_seconds_from_timestamp() {
+    local ts="$1"
+    NAIVE_TS_SECONDS=0
+    NAIVE_TS_DAYS=0
+    if ! [[ "$ts" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})_([0-9]{2})-([0-9]{2})-([0-9]{2})$ ]]; then
+        return 1
+    fi
+    local y=$((10#${BASH_REMATCH[1]}))
+    local mo=$((10#${BASH_REMATCH[2]}))
+    local d=$((10#${BASH_REMATCH[3]}))
+    local h=$((10#${BASH_REMATCH[4]}))
+    local mi=$((10#${BASH_REMATCH[5]}))
+    local s=$((10#${BASH_REMATCH[6]}))
+    if [ "$y" -lt 1970 ] || [ "$mo" -lt 1 ] || [ "$mo" -gt 12 ] || [ "$d" -lt 1 ] || [ "$d" -gt 31 ] || [ "$h" -gt 23 ] || [ "$mi" -gt 59 ] || [ "$s" -gt 60 ]; then
+        return 1
+    fi
+    days_from_civil "$y" "$mo" "$d"
+    NAIVE_TS_DAYS="$DAYS_FROM_CIVIL_RESULT"
+    NAIVE_TS_SECONDS=$(( DAYS_FROM_CIVIL_RESULT * 86400 + h * 3600 + mi * 60 + s ))
+    return 0
+}
+
+# Ermittelt Alter in Tagen, ISO-Woche und Monat eines Zeitstempels.
+# Die Berechnung erfolgt rein in Bash und ist damit unabhängig von GNU-/BSD-/SunOS-Varianten von date.
 # Rückgabe via globale Variablen:
-#   PARSED_TS_EPOCH, PARSED_TS_AGE_DAYS, PARSED_TS_ISO_WEEK, PARSED_TS_MONTH
+#   PARSED_TS_VALID (1=lesbar, 0=nicht lesbar), PARSED_TS_EPOCH, PARSED_TS_AGE_DAYS, PARSED_TS_ISO_WEEK, PARSED_TS_MONTH
+# Ist der Zeitstempel nicht lesbar, bleibt PARSED_TS_VALID=0; Aufrufer dürfen solche Sätze NICHT löschen.
+# Der Rückgabewert ist immer 0 (auch unter 'set -e' gefahrlos aufrufbar) - maßgeblich ist PARSED_TS_VALID.
 function parse_timestamp_date_info() {
     local ts="$1"
-    local now_epoch="${2:-$(date +%s)}"
-    local epoch=""
-    local iso_week=""
-    local cal_month=""
+    local now_epoch="${2:-}"
 
-    # BSD date (macOS)
-    local out
-    out="$(date -j -f "%Y-%m-%d_%H-%M-%S" "$ts" "+%s %G-W%V %Y-%m" 2>/dev/null || true)"
-    if [ -z "$out" ]; then
-        # GNU date (Linux)
-        local formatted_dt="${ts:0:10} ${ts:11:2}:${ts:14:2}:${ts:17:2}"
-        out="$(date -d "$formatted_dt" "+%s %G-W%V %Y-%m" 2>/dev/null || true)"
+    PARSED_TS_VALID=0
+    PARSED_TS_EPOCH=0
+    PARSED_TS_AGE_DAYS=0
+    PARSED_TS_ISO_WEEK="${ts:0:4}-W00"
+    PARSED_TS_MONTH="${ts:0:7}"
+
+    # Aktuelle lokale Zeit einmal je Skriptlauf ermitteln (portabel: nur Formatangaben, keine Datumsarithmetik)
+    if [ -z "${RETENTION_NOW_NAIVE:-}" ] || [ -z "${RETENTION_NOW_EPOCH:-}" ]; then
+        local now_ts
+        now_ts="$(date +%Y-%m-%d_%H-%M-%S 2>/dev/null)"
+        if ! naive_seconds_from_timestamp "$now_ts"; then
+            return 0
+        fi
+        RETENTION_NOW_NAIVE="$NAIVE_TS_SECONDS"
+        RETENTION_NOW_EPOCH="$(date +%s 2>/dev/null)"
+        [[ "$RETENTION_NOW_EPOCH" =~ ^[0-9]+$ ]] || RETENTION_NOW_EPOCH=0
     fi
 
-    if [ -n "$out" ]; then
-        read -r epoch iso_week cal_month <<< "$out"
-    else
-        epoch=0
-        iso_week="${ts:0:4}-W00"
-        cal_month="${ts:0:7}"
+    local now_naive="$RETENTION_NOW_NAIVE"
+    if [[ "$now_epoch" =~ ^[0-9]+$ ]] && [ "$RETENTION_NOW_EPOCH" -gt 0 ]; then
+        now_naive=$(( RETENTION_NOW_NAIVE + now_epoch - RETENTION_NOW_EPOCH ))
     fi
 
-    local age_s=$((now_epoch - epoch))
+    if ! naive_seconds_from_timestamp "$ts"; then
+        return 0
+    fi
+    local ts_naive="$NAIVE_TS_SECONDS"
+    local ts_days="$NAIVE_TS_DAYS"
+    local year=$((10#${ts:0:4}))
+
+    local age_s=$(( now_naive - ts_naive ))
     local age_days=0
     if [ "$age_s" -gt 0 ]; then
-        age_days=$((age_s / 86400))
+        age_days=$(( age_s / 86400 ))
     fi
 
-    PARSED_TS_EPOCH="$epoch"
+    # ISO-8601-Kalenderwoche: maßgeblich ist der Donnerstag der Woche (1970-01-01 war ein Donnerstag)
+    local weekday=$(( (ts_days + 3) % 7 ))          # 0 = Montag ... 6 = Sonntag
+    local thursday=$(( ts_days - weekday + 3 ))
+    local iso_year="$year"
+    days_from_civil $((year + 1)) 1 1
+    if [ "$thursday" -ge "$DAYS_FROM_CIVIL_RESULT" ]; then
+        iso_year=$((year + 1))
+    else
+        days_from_civil "$year" 1 1
+        if [ "$thursday" -lt "$DAYS_FROM_CIVIL_RESULT" ]; then
+            iso_year=$((year - 1))
+        fi
+    fi
+    days_from_civil "$iso_year" 1 1
+    local iso_week=$(( (thursday - DAYS_FROM_CIVIL_RESULT) / 7 + 1 ))
+
+    PARSED_TS_VALID=1
+    PARSED_TS_EPOCH="$ts_naive"
     PARSED_TS_AGE_DAYS="$age_days"
-    PARSED_TS_ISO_WEEK="$iso_week"
-    PARSED_TS_MONTH="$cal_month"
+    printf -v PARSED_TS_ISO_WEEK '%04d-W%02d' "$iso_year" "$iso_week"
+    PARSED_TS_MONTH="${ts:0:7}"
+    return 0
 }
 
 # Fasst gefundene Dateien zu atomaren Backup-Sätzen nach Zeitstempel zusammen
@@ -447,15 +797,24 @@ function parse_timestamp_date_info() {
 #   $3..$N: expected_db_names
 # Liest globale Arrays RAW_FILES und RAW_SIZES
 # Füllt globale Ergebnis-Arrays (sortiert absteigend nach Zeitstempel):
-#   SET_TIMESTAMPS, SET_IS_COMPLETE, SET_BYTES, SET_FILES_COUNT, SET_FILE_LIST, SET_SCOPE_DESC
+#   SET_TIMESTAMPS, SET_IS_COMPLETE, SET_HAS_DBS, SET_HAS_FILES, SET_BYTES, SET_FILES_COUNT, SET_FILE_LIST, SET_SCOPE_DESC
+#
+# Vollständigkeit: Ein Satz gilt als vollständig, wenn er einem gültigen Sicherungsumfang entspricht:
+#   - "alles":   alle erwarteten Datenbanken + Datei-Archiv
+#   - "db":      alle erwarteten Datenbanken (Lauf mit --scope=db)
+#   - "dateien": nur das Datei-Archiv (Lauf mit --scope=dateien)
+# Unvollständig ist ein Satz nur, wenn Datenbank-Dumps vorhanden sind, aber erwartete Datenbanken fehlen.
+# ($2 expect_files bleibt aus Kompatibilitätsgründen in der Signatur erhalten, wird aber nicht mehr ausgewertet.)
 function group_backup_sets() {
     local project_basis="$1"
-    local expect_files="$2"
+    : "${2:-}" # expect_files: nicht mehr ausgewertet
     shift 2
     local expected_dbs=("$@")
 
     SET_TIMESTAMPS=()
     SET_IS_COMPLETE=()
+    SET_HAS_DBS=()
+    SET_HAS_FILES=()
     SET_BYTES=()
     SET_FILES_COUNT=()
     SET_FILE_LIST=()
@@ -491,29 +850,31 @@ function group_backup_sets() {
         [ -z "$current_ts" ] && return 0
 
         local is_complete=1
+        local has_all_dbs=0
         local missing_items=()
 
-        if [ "$expect_files" = "true" ] && [ "$set_has_files" -ne 1 ]; then
-            is_complete=0
-            missing_items+=("files")
-        fi
-
-        local exp_db
-        for exp_db in "${expected_dbs[@]}"; do
-            [ -z "$exp_db" ] && continue
-            local found_db=0
-            local s_db
-            for s_db in "${set_dbs[@]}"; do
-                if [ "$s_db" = "$exp_db" ]; then
-                    found_db=1
-                    break
+        # Datenbanken nur prüfen, wenn der Satz überhaupt Dumps enthält
+        # (ein reiner Datei-Satz aus einem Lauf mit --scope=dateien ist vollständig)
+        if [ "${#set_dbs[@]}" -gt 0 ]; then
+            has_all_dbs=1
+            local exp_db
+            for exp_db in "${expected_dbs[@]}"; do
+                [ -z "$exp_db" ] && continue
+                local found_db=0
+                local s_db
+                for s_db in "${set_dbs[@]}"; do
+                    if [ "$s_db" = "$exp_db" ]; then
+                        found_db=1
+                        break
+                    fi
+                done
+                if [ "$found_db" -ne 1 ]; then
+                    is_complete=0
+                    has_all_dbs=0
+                    missing_items+=("DB:$exp_db")
                 fi
             done
-            if [ "$found_db" -ne 1 ]; then
-                is_complete=0
-                missing_items+=("DB:$exp_db")
-            fi
-        done
+        fi
 
         local scope_desc=""
         if [ "${#set_dbs[@]}" -gt 0 ] && [ "$set_has_files" -eq 1 ]; then
@@ -527,11 +888,13 @@ function group_backup_sets() {
         fi
 
         if [ "$is_complete" -ne 1 ] && [ "${#missing_items[@]}" -gt 0 ]; then
-            scope_desc="$scope_desc (unvollständig: fehlt ${missing_items[*]})"
+            scope_desc="unvollständig: fehlt ${missing_items[*]}"
         fi
 
         SET_TIMESTAMPS+=("$current_ts")
         SET_IS_COMPLETE+=("$is_complete")
+        SET_HAS_DBS+=("$has_all_dbs")
+        SET_HAS_FILES+=("$set_has_files")
         SET_BYTES+=("$set_bytes")
         SET_FILES_COUNT+=("$set_files_count")
         SET_FILE_LIST+=("${set_file_list[*]}")
@@ -572,7 +935,7 @@ function group_backup_sets() {
 #   $6: now_epoch (Standard: aktuelle Zeit)
 # Füllt globale Ergebnis-Arrays:
 #   SET_DECISIONS ("BEHALTEN" / "LOESCHEN")
-#   SET_REASONS ("taeglich", "woechentlich", "monatlich", "minimum", "unvollstaendig_alt", "unvollstaendig_neu", "tage_abgelaufen", "zu_alt", "retention_aus")
+#   SET_REASONS ("taeglich", "woechentlich", "monatlich", "minimum", "unvollstaendig_alt", "unvollstaendig_neu", "tage_abgelaufen", "zu_alt", "retention_aus", "datum_unlesbar")
 #   SET_AGE_DAYS, SET_ISO_WEEKS, SET_MONTHS
 function evaluate_retention_sets() {
     local mode="${1:-staffel}"
@@ -580,7 +943,7 @@ function evaluate_retention_sets() {
     local weekly_days="${3:-90}"
     local monthly_days="${4:-365}"
     local min_sets="${5:-3}"
-    local now_epoch="${6:-$(date +%s)}"
+    local now_epoch="${6:-}"
 
     local count="${#SET_TIMESTAMPS[@]}"
     SET_DECISIONS=()
@@ -588,11 +951,13 @@ function evaluate_retention_sets() {
     SET_AGE_DAYS=()
     SET_ISO_WEEKS=()
     SET_MONTHS=()
+    local set_ts_valid=()
 
     local i
     for ((i=0; i<count; i++)); do
         local ts="${SET_TIMESTAMPS[$i]}"
         parse_timestamp_date_info "$ts" "$now_epoch"
+        set_ts_valid[$i]="$PARSED_TS_VALID"
         SET_AGE_DAYS[$i]="$PARSED_TS_AGE_DAYS"
         SET_ISO_WEEKS[$i]="$PARSED_TS_ISO_WEEK"
         SET_MONTHS[$i]="$PARSED_TS_MONTH"
@@ -606,53 +971,32 @@ function evaluate_retention_sets() {
         return 0
     fi
 
-    if [ "$mode" = "tage" ]; then
-        local succ_rank=0
-        local has_newer_complete=0
-        for ((i=0; i<count; i++)); do
-            local is_comp="${SET_IS_COMPLETE[$i]}"
-            local age="${SET_AGE_DAYS[$i]}"
-
-            if [ "$is_comp" = "1" ] || [ "$is_comp" = "true" ]; then
-                succ_rank=$((succ_rank + 1))
-                has_newer_complete=1
-                if [ "$succ_rank" -le "$min_sets" ]; then
-                    SET_DECISIONS[$i]="BEHALTEN"
-                    SET_REASONS[$i]="minimum"
-                elif [ "$daily_days" -eq 0 ] || [ "$age" -le "$daily_days" ]; then
-                    SET_DECISIONS[$i]="BEHALTEN"
-                    SET_REASONS[$i]="taeglich"
-                else
-                    SET_DECISIONS[$i]="LOESCHEN"
-                    SET_REASONS[$i]="tage_abgelaufen"
-                fi
-            else
-                if [ "$age" -le 7 ]; then
-                    SET_DECISIONS[$i]="BEHALTEN"
-                    SET_REASONS[$i]="unvollstaendig_neu"
-                elif [ "$has_newer_complete" -eq 1 ]; then
-                    SET_DECISIONS[$i]="LOESCHEN"
-                    SET_REASONS[$i]="unvollstaendig_alt"
-                else
-                    SET_DECISIONS[$i]="BEHALTEN"
-                    SET_REASONS[$i]="minimum"
-                fi
-            fi
-        done
-        return 0
-    fi
-
-    # mode == "staffel"
-    local seen_weeks=" "
-    local seen_months=" "
+    # Abgedeckte Wochen/Monate getrennt für Datenbank- und Datei-Sicherungen merken, damit z. B. ein
+    # täglicher Nur-DB-Satz nicht das einzige Datei-Archiv einer Woche bzw. eines Monats verdrängt.
+    local seen_weeks_db=" "
+    local seen_weeks_files=" "
+    local seen_months_db=" "
+    local seen_months_files=" "
     local succ_rank=0
     local has_newer_complete=0
+    local kept_any_db=0
+    local kept_any_files=0
 
     for ((i=0; i<count; i++)); do
         local is_comp="${SET_IS_COMPLETE[$i]}"
         local age="${SET_AGE_DAYS[$i]}"
         local week="${SET_ISO_WEEKS[$i]}"
         local month="${SET_MONTHS[$i]}"
+        # Ohne Angabe (z. B. bei direktem Aufruf aus Tests) gilt ein Satz als Voll-Satz
+        local has_db="${SET_HAS_DBS[$i]:-1}"
+        local has_files="${SET_HAS_FILES[$i]:-1}"
+
+        # Sicherheitsnetz: Sätze mit nicht lesbarem Datum werden niemals gelöscht
+        if [ "${set_ts_valid[$i]}" != "1" ]; then
+            SET_DECISIONS[$i]="BEHALTEN"
+            SET_REASONS[$i]="datum_unlesbar"
+            continue
+        fi
 
         if [ "$is_comp" != "1" ] && [ "$is_comp" != "true" ]; then
             if [ "$age" -le 7 ]; then
@@ -672,52 +1016,65 @@ function evaluate_retention_sets() {
         succ_rank=$((succ_rank + 1))
         has_newer_complete=1
 
-        # 1. Tägliche Staffel (alle Sätze bis daily_days)
-        if [ "$age" -le "$daily_days" ]; then
-            SET_DECISIONS[$i]="BEHALTEN"
-            SET_REASONS[$i]="taeglich"
-            seen_weeks="${seen_weeks}${week} "
-            seen_months="${seen_months}${month} "
+        local decision="LOESCHEN"
+        local reason="zu_alt"
+        [ "$mode" = "tage" ] && reason="tage_abgelaufen"
 
-        # 2. Wöchentliche Staffel (bis weekly_days: jüngster Satz der ISO-Woche)
-        elif [ "$age" -le "$weekly_days" ]; then
-            if [[ "$seen_weeks" != *" $week "* ]]; then
-                SET_DECISIONS[$i]="BEHALTEN"
-                SET_REASONS[$i]="woechentlich"
-                seen_weeks="${seen_weeks}${week} "
-                seen_months="${seen_months}${month} "
-            elif [ "$succ_rank" -le "$min_sets" ]; then
-                SET_DECISIONS[$i]="BEHALTEN"
-                SET_REASONS[$i]="minimum"
-            else
-                SET_DECISIONS[$i]="LOESCHEN"
-                SET_REASONS[$i]="zu_alt"
+        if [ "$mode" = "tage" ]; then
+            if [ "$daily_days" -eq 0 ] || [ "$age" -le "$daily_days" ]; then
+                decision="BEHALTEN"
+                reason="taeglich"
             fi
-
-        # 3. Monatliche Staffel (bis monthly_days oder unbegrenzt wenn 0: jüngster Satz des Kalendermonats)
-        elif [ "$monthly_days" -eq 0 ] || [ "$age" -le "$monthly_days" ]; then
-            if [[ "$seen_months" != *" $month "* ]]; then
-                SET_DECISIONS[$i]="BEHALTEN"
-                SET_REASONS[$i]="monatlich"
-                seen_months="${seen_months}${month} "
-            elif [ "$succ_rank" -le "$min_sets" ]; then
-                SET_DECISIONS[$i]="BEHALTEN"
-                SET_REASONS[$i]="minimum"
-            else
-                SET_DECISIONS[$i]="LOESCHEN"
-                SET_REASONS[$i]="zu_alt"
-            fi
-
-        # 4. Älter als monatliche Grenze
         else
-            if [ "$succ_rank" -le "$min_sets" ]; then
-                SET_DECISIONS[$i]="BEHALTEN"
-                SET_REASONS[$i]="minimum"
-            else
-                SET_DECISIONS[$i]="LOESCHEN"
-                SET_REASONS[$i]="zu_alt"
+            # mode == "staffel"
+            # 1. Tägliche Staffel (alle Sätze bis daily_days)
+            if [ "$age" -le "$daily_days" ]; then
+                decision="BEHALTEN"
+                reason="taeglich"
+
+            # 2. Wöchentliche Staffel (bis weekly_days: jüngster Satz der ISO-Woche je Sicherungsart)
+            elif [ "$age" -le "$weekly_days" ]; then
+                if { [ "$has_db" = "1" ] && [[ "$seen_weeks_db" != *" $week "* ]]; } || { [ "$has_files" = "1" ] && [[ "$seen_weeks_files" != *" $week "* ]]; }; then
+                    decision="BEHALTEN"
+                    reason="woechentlich"
+                fi
+
+            # 3. Monatliche Staffel (bis monthly_days oder unbegrenzt wenn 0: jüngster Satz des Kalendermonats je Sicherungsart)
+            elif [ "$monthly_days" -eq 0 ] || [ "$age" -le "$monthly_days" ]; then
+                if { [ "$has_db" = "1" ] && [[ "$seen_months_db" != *" $month "* ]]; } || { [ "$has_files" = "1" ] && [[ "$seen_months_files" != *" $month "* ]]; }; then
+                    decision="BEHALTEN"
+                    reason="monatlich"
+                fi
             fi
         fi
+
+        # Mindestbestand: die jüngsten N vollständigen Sätze sowie jeweils der jüngste Satz
+        # mit Datenbank(en) bzw. mit Datei-Archiv bleiben unabhängig vom Alter erhalten.
+        if [ "$decision" != "BEHALTEN" ]; then
+            if [ "$succ_rank" -le "$min_sets" ]; then
+                decision="BEHALTEN"
+                reason="minimum"
+            elif { [ "$has_db" = "1" ] && [ "$kept_any_db" -eq 0 ]; } || { [ "$has_files" = "1" ] && [ "$kept_any_files" -eq 0 ]; }; then
+                decision="BEHALTEN"
+                reason="minimum"
+            fi
+        fi
+
+        if [ "$decision" = "BEHALTEN" ]; then
+            if [ "$has_db" = "1" ]; then
+                kept_any_db=1
+                seen_weeks_db="${seen_weeks_db}${week} "
+                seen_months_db="${seen_months_db}${month} "
+            fi
+            if [ "$has_files" = "1" ]; then
+                kept_any_files=1
+                seen_weeks_files="${seen_weeks_files}${week} "
+                seen_months_files="${seen_months_files}${month} "
+            fi
+        fi
+
+        SET_DECISIONS[$i]="$decision"
+        SET_REASONS[$i]="$reason"
     done
 }
 
@@ -743,6 +1100,7 @@ function apply_retention_local() {
 
     local PROJEKT_BASIS_DATEINAME=""
     local RETENTION_MODE=""
+    local BACKUP_LIVE_TIME=""
     local KEEP_DAILY_DAYS=""
     local KEEP_WEEKLY_DAYS=""
     local KEEP_MONTHLY_DAYS=""
@@ -760,12 +1118,12 @@ function apply_retention_local() {
     local backup_dir="$p_env_dir/$p_basis/"
     [ -d "$backup_dir" ] || return 0
 
-    local ret_mode="${RETENTION_MODE:-aus}"
-
-    local daily_days="${KEEP_DAILY_DAYS:-30}"
-    local weekly_days="${KEEP_WEEKLY_DAYS:-90}"
-    local monthly_days="${KEEP_MONTHLY_DAYS:-365}"
-    local min_sets="${KEEP_MIN_SETS:-3}"
+    resolve_retention_settings
+    local ret_mode="$RET_MODE"
+    local daily_days="$RET_DAILY"
+    local weekly_days="$RET_WEEKLY"
+    local monthly_days="$RET_MONTHLY"
+    local min_sets="$RET_MIN"
 
     local expect_files="false"
     [ -n "$SOURCE_FILES_DIR" ] && expect_files="true"
@@ -792,47 +1150,103 @@ function apply_retention_local() {
         fi
     done
 
-    [ "${#RAW_FILES[@]}" -eq 0 ] && return 0
+    if [ "${#RAW_FILES[@]}" -gt 0 ]; then
+        group_backup_sets "$p_basis" "$expect_files" "${exp_dbs[@]}"
+        evaluate_retention_sets "$ret_mode" "$daily_days" "$weekly_days" "$monthly_days" "$min_sets"
 
-    group_backup_sets "$p_basis" "$expect_files" "${exp_dbs[@]}"
-    evaluate_retention_sets "$ret_mode" "$daily_days" "$weekly_days" "$monthly_days" "$min_sets"
+        local delete_timestamps=" "
+        local s_idx
+        for ((s_idx=0; s_idx<${#SET_TIMESTAMPS[@]}; s_idx++)); do
+            local ts="${SET_TIMESTAMPS[$s_idx]}"
+            local dec="${SET_DECISIONS[$s_idx]}"
+            local rsn="${SET_REASONS[$s_idx]}"
+            local s_bytes="${SET_BYTES[$s_idx]}"
+            local s_fcount="${SET_FILES_COUNT[$s_idx]}"
 
-    local s_idx
-    for ((s_idx=0; s_idx<${#SET_TIMESTAMPS[@]}; s_idx++)); do
-        local ts="${SET_TIMESTAMPS[$s_idx]}"
-        local dec="${SET_DECISIONS[$s_idx]}"
-        local rsn="${SET_REASONS[$s_idx]}"
-        local s_bytes="${SET_BYTES[$s_idx]}"
-        local s_fcount="${SET_FILES_COUNT[$s_idx]}"
-        local s_flist="${SET_FILE_LIST[$s_idx]}"
+            if [ "$dec" = "BEHALTEN" ]; then
+                RETENTION_LOCAL_KEPT=$((RETENTION_LOCAL_KEPT + 1))
+            else
+                RETENTION_LOCAL_DELETED=$((RETENTION_LOCAL_DELETED + 1))
+                RETENTION_LOCAL_FREED_BYTES=$((RETENTION_LOCAL_FREED_BYTES + s_bytes))
 
-        if [ "$dec" = "BEHALTEN" ]; then
-            RETENTION_LOCAL_KEPT=$((RETENTION_LOCAL_KEPT + 1))
-        else
-            RETENTION_LOCAL_DELETED=$((RETENTION_LOCAL_DELETED + 1))
-            RETENTION_LOCAL_FREED_BYTES=$((RETENTION_LOCAL_FREED_BYTES + s_bytes))
-
-            if [ "$is_dry_run" != "true" ] && [ "$allow_delete" = "true" ]; then
-                echo "[RETENTION][LOKAL] Lösche Satz $ts (Grund: $rsn, $s_fcount Dateien, $(format_bytes_human "$s_bytes"))" | tee -a "$log_target"
-                local del_f
-                for del_f in $s_flist; do
-                    if parse_backup_filename "$del_f" "$p_basis"; then
-                        rm -f "$backup_dir$del_f"
-                        echo "  [LOKAL] gelöscht: $del_f" | tee -a "$log_target"
-                    fi
-                done
+                if [ "$is_dry_run" != "true" ] && [ "$allow_delete" = "true" ]; then
+                    echo "[RETENTION][LOKAL] Lösche Satz $ts (Grund: $rsn, $s_fcount Dateien, $(format_bytes_human "$s_bytes"))" | tee -a "$log_target"
+                    delete_timestamps="${delete_timestamps}${ts} "
+                fi
             fi
-        fi
-    done
+        done
 
-    # Alte Logs bereinigen, wenn im Staffel-Modus
+        # Dateien der zu löschenden Sätze in einem Durchlauf über den Zeitstempel im Dateinamen bestimmen
+        # (robust auch bei Leerzeichen im Namen; nur Dateien, die dem Projektmuster entsprechen)
+        if [ "$delete_timestamps" != " " ]; then
+            local r_i
+            for ((r_i=0; r_i<${#RAW_FILES[@]}; r_i++)); do
+                local del_f="${RAW_FILES[$r_i]}"
+                if parse_backup_filename "$del_f" "$p_basis" && [[ "$delete_timestamps" == *" $PARSED_BACKUP_TS "* ]]; then
+                    rm -f "$backup_dir$del_f"
+                    echo "  [LOKAL] gelöscht: $del_f" | tee -a "$log_target"
+                fi
+            done
+        fi
+    fi
+
     if [ "$is_dry_run" != "true" ] && [ "$allow_delete" = "true" ]; then
+        # Als defekt markierte Dateien (fehlgeschlagene Selbstprüfung) nach 7 Tagen entfernen
+        cleanup_defect_backup_files "$backup_dir" "$p_basis" "$log_target"
+
+        # Alte Logs bereinigen
         local log_clean_days="$daily_days"
         [ "$log_clean_days" -lt 30 ] && log_clean_days=30
-        find "$basename/log" -maxdepth 1 -type f -name "${p_basis}_*.log" -mtime +"$log_clean_days" -delete 2>/dev/null || true
+        cleanup_old_project_logs "$p_basis" "$log_clean_days"
     fi
 
     return 0
+}
+
+# Entfernt als defekt markierte Backup-Dateien (<basis>_<zeitstempel>_*.defekt), die älter als 7 Tage sind.
+# Diese Dateien stammen aus Läufen mit fehlgeschlagener Selbstprüfung und zählen nie als gültiger Satz.
+function cleanup_defect_backup_files() {
+    local backup_dir="$1"
+    local p_basis="$2"
+    local log_target="${3:-/dev/null}"
+    [ -d "$backup_dir" ] || return 0
+
+    local f
+    for f in "${backup_dir%/}/${p_basis}_"*.defekt; do
+        [ -f "$f" ] || continue
+        local fname
+        fname="$(basename "$f")"
+        local rest="${fname#"${p_basis}_"}"
+        local ts="${rest:0:19}"
+        parse_timestamp_date_info "$ts"
+        if [ "$PARSED_TS_VALID" = "1" ] && [ "$PARSED_TS_AGE_DAYS" -gt 7 ]; then
+            rm -f "$f"
+            echo "  [LOKAL] defekte Datei nach 7 Tagen entfernt: $fname" | tee -a "$log_target"
+        fi
+    done
+}
+
+# Löscht Logdateien eines Projekts, die älter als N Tage sind. Das Alter wird aus dem Zeitstempel im
+# Dateinamen bestimmt (<basis>_<YYYY-MM-DD_HH-MM-SS>.log), damit keine Logs anderer Projekte mit
+# ähnlichem Namensanfang (z. B. "kunde" und "kunde_alt") getroffen werden.
+function cleanup_old_project_logs() {
+    local p_basis="$1"
+    local max_age_days="$2"
+    local log_dir="$basename/log"
+    [ -d "$log_dir" ] || return 0
+
+    local f
+    for f in "$log_dir/${p_basis}_"*.log; do
+        [ -f "$f" ] || continue
+        local fname
+        fname="$(basename "$f")"
+        local rest="${fname#"${p_basis}_"}"
+        [ "${#rest}" -eq 23 ] || continue          # exakt "<zeitstempel>.log"
+        parse_timestamp_date_info "${rest%.log}"
+        if [ "$PARSED_TS_VALID" = "1" ] && [ "$PARSED_TS_AGE_DAYS" -gt "$max_age_days" ]; then
+            rm -f "$f"
+        fi
+    done
 }
 
 # Führt die entfernte Aufbewahrungsbereinigung via SFTP-Batch durch
@@ -851,6 +1265,19 @@ function apply_retention_remote() {
     RETENTION_REMOTE_DELETED=0
     RETENTION_REMOTE_FREED_BYTES=0
     RETENTION_REMOTE_ERROR=""
+    RETENTION_REMOTE_TARGETS=0
+
+    # Ergebnis-Arrays leeren, damit Aufrufer (z. B. die Dry-Run-Vorschau) keine lokalen Sätze als "remote" anzeigen
+    SET_TIMESTAMPS=()
+    SET_IS_COMPLETE=()
+    SET_HAS_DBS=()
+    SET_HAS_FILES=()
+    SET_BYTES=()
+    SET_FILES_COUNT=()
+    SET_FILE_LIST=()
+    SET_SCOPE_DESC=()
+    SET_DECISIONS=()
+    SET_REASONS=()
 
     [ -f "$p_env" ] || return 0
     local p_name
@@ -858,6 +1285,7 @@ function apply_retention_remote() {
 
     local PROJEKT_BASIS_DATEINAME=""
     local RETENTION_MODE=""
+    local BACKUP_LIVE_TIME=""
     local KEEP_DAILY_DAYS=""
     local KEEP_WEEKLY_DAYS=""
     local KEEP_MONTHLY_DAYS=""
@@ -892,41 +1320,12 @@ function apply_retention_remote() {
         return 0
     fi
 
-    # Remote-Zugangsdaten identifizieren
-    local r_host=""
-    local r_user=""
-    local r_port="22"
-    local r_key=""
-    local r_pass=""
-    local r_dir=""
-    local r_ssh="${SFTP_PATH_TO_SSH_BINARY:-$(command -v ssh)}"
-
-    if [ -n "$SFTP_HOST" ]; then
-        r_host="$SFTP_HOST"
-        r_user="$SFTP_USER"
-        r_port="${SFTP_PORT:-22}"
-        r_key="$SFTP_KEY"
-        r_pass="$SFTP_PASSWORD"
-        r_dir="$SFTP_DIRECTORY"
-    elif [ -n "$RSYNC_HOST" ]; then
-        r_host="$RSYNC_HOST"
-        r_user="$RSYNC_USER"
-        r_port="${RSYNC_PORT:-22}"
-        r_key="$RSYNC_KEY"
-        r_pass="$RSYNC_PASSWORD"
-        r_dir="$RSYNC_DIRECTORY"
-        r_ssh="$(command -v ssh)"
-    else
-        # Kein Remote-Ziel konfiguriert
-        return 0
-    fi
-
-    local ret_mode="${RETENTION_MODE:-aus}"
-
-    local daily_days="${KEEP_DAILY_DAYS:-30}"
-    local weekly_days="${KEEP_WEEKLY_DAYS:-90}"
-    local monthly_days="${KEEP_MONTHLY_DAYS:-365}"
-    local min_sets="${KEEP_MIN_SETS:-3}"
+    resolve_retention_settings
+    local ret_mode="$RET_MODE"
+    local daily_days="$RET_DAILY"
+    local weekly_days="$RET_WEEKLY"
+    local monthly_days="$RET_MONTHLY"
+    local min_sets="$RET_MIN"
 
     local expect_files="false"
     [ -n "$SOURCE_FILES_DIR" ] && expect_files="true"
@@ -940,59 +1339,52 @@ function apply_retention_remote() {
         done
     fi
 
-    # SFTP Batch zur Dateiliste erstellen
-    local sftp_ls_batch="$basename/.${p_basis}_sftp_ls_$$"
-    if [ -n "$r_dir" ]; then
-        echo "cd \"$r_dir\"" > "$sftp_ls_batch"
-    else
-        : > "$sftp_ls_batch"
-    fi
-    echo "ls -l" >> "$sftp_ls_batch"
-    echo "exit" >> "$sftp_ls_batch"
+    # Alle konfigurierten Remote-Ziele bereinigen (SFTP und rsync; identische Ziele nur einmal)
+    local overall_rc=0
+    local done_target=""
 
-    local ssh_opts=(-o "Port=$r_port" -o "ConnectTimeout=15" -o "StrictHostKeyChecking=accept-new")
-    if [ -n "$r_key" ]; then
-        ssh_opts+=(-o "PubkeyAuthentication=yes" -o "IdentityFile=$r_key")
-        if [ -n "$r_pass" ]; then
-            ssh_opts+=(-o "BatchMode=no")
-        else
-            ssh_opts+=(-o "BatchMode=yes")
-        fi
-    elif [ -n "$r_pass" ]; then
-        ssh_opts+=(-o "BatchMode=no" -o "PubkeyAuthentication=no" -o "NumberOfPasswordPrompts=1")
-    else
-        ssh_opts+=(-o "BatchMode=yes")
+    if [ -n "$SFTP_HOST" ]; then
+        done_target="$SFTP_USER@$SFTP_HOST:${SFTP_PORT:-22}:$SFTP_DIRECTORY"
+        _apply_retention_remote_target "SFTP" "$SFTP_HOST" "${SFTP_PORT:-22}" "$SFTP_USER" "$SFTP_KEY" "$SFTP_PASSWORD" "$SFTP_DIRECTORY" "${SFTP_PATH_TO_SSH_BINARY:-}" || overall_rc=1
+    fi
+    if [ -n "$RSYNC_HOST" ] && [ "$RSYNC_USER@$RSYNC_HOST:${RSYNC_PORT:-22}:$RSYNC_DIRECTORY" != "$done_target" ]; then
+        _apply_retention_remote_target "rsync" "$RSYNC_HOST" "${RSYNC_PORT:-22}" "$RSYNC_USER" "$RSYNC_KEY" "$RSYNC_PASSWORD" "$RSYNC_DIRECTORY" "" || overall_rc=1
     fi
 
-    local sftp_out
-    if [ -n "$r_pass" ]; then
-        sftp_out=$(run_with_ssh_password "$r_pass" sftp ${r_ssh:+-S "$r_ssh"} "${ssh_opts[@]}" -b "$sftp_ls_batch" "$r_user@$r_host" 2>&1)
-    else
-        sftp_out=$(sftp ${r_ssh:+-S "$r_ssh"} "${ssh_opts[@]}" -b "$sftp_ls_batch" "$r_user@$r_host" 2>&1)
-    fi
-    local sftp_rc=$?
-    rm -f "$sftp_ls_batch"
+    return "$overall_rc"
+}
 
-    if [ "$sftp_rc" -ne 0 ]; then
-        RETENTION_REMOTE_ERROR="SFTP-Verbindungsfehler beim Auflisten (Status: $sftp_rc)"
-        echo "Warnung: Remote-Dateiliste für '$p_name' konnte nicht per SFTP abgefragt werden (Status: $sftp_rc)." | tee -a "$log_target" >&2
+# Bereinigt ein einzelnes Remote-Ziel per SFTP. Wird nur von apply_retention_remote aufgerufen und nutzt
+# dessen lokale Variablen (p_name, p_basis, Aufbewahrungswerte, is_dry_run, allow_delete, log_target).
+function _apply_retention_remote_target() {
+    local t_label="$1"
+    local r_host="$2"
+    local r_port="$3"
+    local r_user="$4"
+    local r_key="$5"
+    local r_pass="$6"
+    local r_dir="$7"
+    local r_ssh="$8"
+
+    RETENTION_REMOTE_TARGETS=$((RETENTION_REMOTE_TARGETS + 1))
+
+    local ls_rc=0
+    sftp_list_remote_files "$r_host" "$r_port" "$r_user" "$r_key" "$r_pass" "$r_dir" "$r_ssh" || ls_rc=$?
+    if [ "$ls_rc" -ne 0 ]; then
+        RETENTION_REMOTE_ERROR="SFTP-Verbindungsfehler beim Auflisten ($t_label-Ziel, Status: $ls_rc)"
+        echo "Warnung: Remote-Dateiliste für '$p_name' ($t_label-Ziel) konnte nicht per SFTP abgefragt werden (Status: $ls_rc)." | tee -a "$log_target" >&2
         return 1
     fi
 
     RAW_FILES=()
     RAW_SIZES=()
-    while IFS= read -r line; do
-        [[ "$line" =~ ^[-l] ]] || continue
-        local f_size
-        local f_name
-        f_size=$(echo "$line" | awk '{print $5}')
-        f_name=$(echo "$line" | awk '{for(i=9;i<=NF;++i) printf "%s%s", $i, (i==NF?"":" ")}')
-        [ -z "$f_name" ] && continue
-        if parse_backup_filename "$f_name" "$p_basis"; then
-            RAW_FILES+=("$f_name")
-            RAW_SIZES+=("${f_size:-0}")
+    local l_i
+    for ((l_i=0; l_i<${#SFTP_LIST_NAMES[@]}; l_i++)); do
+        if parse_backup_filename "${SFTP_LIST_NAMES[$l_i]}" "$p_basis"; then
+            RAW_FILES+=("${SFTP_LIST_NAMES[$l_i]}")
+            RAW_SIZES+=("${SFTP_LIST_SIZES[$l_i]:-0}")
         fi
-    done <<< "$sftp_out"
+    done
 
     [ "${#RAW_FILES[@]}" -eq 0 ] && return 0
 
@@ -1000,6 +1392,7 @@ function apply_retention_remote() {
     evaluate_retention_sets "$ret_mode" "$daily_days" "$weekly_days" "$monthly_days" "$min_sets"
 
     local files_to_delete_remote=()
+    local delete_timestamps=" "
     local s_idx
     for ((s_idx=0; s_idx<${#SET_TIMESTAMPS[@]}; s_idx++)); do
         local ts="${SET_TIMESTAMPS[$s_idx]}"
@@ -1007,7 +1400,6 @@ function apply_retention_remote() {
         local rsn="${SET_REASONS[$s_idx]}"
         local s_bytes="${SET_BYTES[$s_idx]}"
         local s_fcount="${SET_FILES_COUNT[$s_idx]}"
-        local s_flist="${SET_FILE_LIST[$s_idx]}"
 
         if [ "$dec" = "BEHALTEN" ]; then
             RETENTION_REMOTE_KEPT=$((RETENTION_REMOTE_KEPT + 1))
@@ -1016,47 +1408,56 @@ function apply_retention_remote() {
             RETENTION_REMOTE_FREED_BYTES=$((RETENTION_REMOTE_FREED_BYTES + s_bytes))
 
             if [ "$is_dry_run" != "true" ] && [ "$allow_delete" = "true" ]; then
-                echo "[RETENTION][REMOTE] Lösche Satz $ts (Grund: $rsn, $s_fcount Dateien, $(format_bytes_human "$s_bytes"))" | tee -a "$log_target"
-                local del_f
-                for del_f in $s_flist; do
-                    if parse_backup_filename "$del_f" "$p_basis"; then
-                        files_to_delete_remote+=("$del_f")
-                    fi
-                done
+                echo "[RETENTION][REMOTE][$t_label] Lösche Satz $ts (Grund: $rsn, $s_fcount Dateien, $(format_bytes_human "$s_bytes"))" | tee -a "$log_target"
+                delete_timestamps="${delete_timestamps}${ts} "
             fi
         fi
     done
 
+    if [ "$delete_timestamps" != " " ]; then
+        local r_i
+        for ((r_i=0; r_i<${#RAW_FILES[@]}; r_i++)); do
+            local del_f="${RAW_FILES[$r_i]}"
+            if parse_backup_filename "$del_f" "$p_basis" && [[ "$delete_timestamps" == *" $PARSED_BACKUP_TS "* ]]; then
+                files_to_delete_remote+=("$del_f")
+            fi
+        done
+    fi
+
     # Löschungen per SFTP-Batch ausführen
     if [ "$is_dry_run" != "true" ] && [ "$allow_delete" = "true" ] && [ "${#files_to_delete_remote[@]}" -gt 0 ]; then
-        local sftp_rm_batch="$basename/.${p_basis}_sftp_rm_$$"
+        local sftp_rm_batch
+        sftp_rm_batch="$(mktemp 2>/dev/null || mktemp -t 'sftprm')" || return 1
+        chmod 600 "$sftp_rm_batch" 2>/dev/null || true
+        register_temp_file "$sftp_rm_batch"
         if [ -n "$r_dir" ]; then
-            echo "cd \"$r_dir\"" > "$sftp_rm_batch"
+            printf 'cd "%s"\n' "$r_dir" > "$sftp_rm_batch"
         else
             : > "$sftp_rm_batch"
         fi
         local rf
         for rf in "${files_to_delete_remote[@]}"; do
-            echo "rm \"$rf\"" >> "$sftp_rm_batch"
+            printf 'rm "%s"\n' "$rf" >> "$sftp_rm_batch"
         done
         echo "exit" >> "$sftp_rm_batch"
 
+        build_ssh_common_opts "$r_host" "$r_port" "$r_key" "$r_pass" "$r_ssh"
         local rm_out
+        local rm_rc=0
         if [ -n "$r_pass" ]; then
-            rm_out=$(run_with_ssh_password "$r_pass" sftp ${r_ssh:+-S "$r_ssh"} "${ssh_opts[@]}" -b "$sftp_rm_batch" "$r_user@$r_host" 2>&1)
+            rm_out=$(run_with_ssh_password "$r_pass" sftp ${r_ssh:+-S "$r_ssh"} "${SSH_COMMON_OPTS[@]}" -b "$sftp_rm_batch" "$r_user@$r_host" 2>&1) || rm_rc=$?
         else
-            rm_out=$(sftp ${r_ssh:+-S "$r_ssh"} "${ssh_opts[@]}" -b "$sftp_rm_batch" "$r_user@$r_host" 2>&1)
+            rm_out=$(sftp ${r_ssh:+-S "$r_ssh"} "${SSH_COMMON_OPTS[@]}" -b "$sftp_rm_batch" "$r_user@$r_host" 2>&1) || rm_rc=$?
         fi
-        local rm_rc=$?
         rm -f "$sftp_rm_batch"
 
         if [ "$rm_rc" -ne 0 ]; then
-            RETENTION_REMOTE_ERROR="SFTP-Löschfehler (Status: $rm_rc)"
-            echo "Warnung: Fehler beim Remote-Löschen per SFTP (Status: $rm_rc): $rm_out" | tee -a "$log_target" >&2
+            RETENTION_REMOTE_ERROR="SFTP-Löschfehler ($t_label-Ziel, Status: $rm_rc)"
+            echo "Warnung: Fehler beim Remote-Löschen per SFTP ($t_label-Ziel, Status: $rm_rc): $rm_out" | tee -a "$log_target" >&2
             return 1
         else
             for rf in "${files_to_delete_remote[@]}"; do
-                echo "  [REMOTE] gelöscht: $rf" | tee -a "$log_target"
+                echo "  [REMOTE][$t_label] gelöscht: $rf" | tee -a "$log_target"
             done
         fi
     fi
@@ -1220,19 +1621,8 @@ function test_sftp_connection() {
         printf 'pwd\nls\nexit\n' > "$sftp_test_batch"
     fi
 
-    local ssh_opts=(-o "Port=$port" -o "ConnectTimeout=15" -o "StrictHostKeyChecking=accept-new")
-    if [ -n "$key" ]; then
-        ssh_opts+=(-o "PubkeyAuthentication=yes" -o "IdentityFile=$key")
-        if [ -n "$password" ]; then
-            ssh_opts+=(-o "BatchMode=no")
-        else
-            ssh_opts+=(-o "BatchMode=yes")
-        fi
-    elif [ -n "$password" ]; then
-        ssh_opts+=(-o "BatchMode=no" -o "PubkeyAuthentication=no" -o "NumberOfPasswordPrompts=1")
-    else
-        ssh_opts+=(-o "BatchMode=yes")
-    fi
+    build_ssh_common_opts "$host" "$port" "$key" "$password" "$ssh_bin"
+    local ssh_opts=("${SSH_COMMON_OPTS[@]}")
 
     local sftp_out=""
     local sftp_rc=0
@@ -1301,15 +1691,8 @@ function test_rsync_connection() {
     echo "Authentifizierung: $auth_info"
     echo "Zielverzeichnis: ${directory:-<Homeverzeichnis>}"
 
-    local rsync_ssh_cmd="ssh -p $port -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new"
-    if [ -n "$key" ]; then
-        rsync_ssh_cmd="$rsync_ssh_cmd -i '$key' -o PubkeyAuthentication=yes"
-        [ -z "$password" ] && rsync_ssh_cmd="$rsync_ssh_cmd -o BatchMode=yes"
-    elif [ -n "$password" ]; then
-        rsync_ssh_cmd="$rsync_ssh_cmd -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1"
-    else
-        rsync_ssh_cmd="$rsync_ssh_cmd -o BatchMode=yes"
-    fi
+    build_rsync_ssh_cmd "$host" "$port" "$key" "$password"
+    local rsync_ssh_cmd="$RSYNC_SSH_CMD"
 
     local remote_target="$user@$host:${directory:+$directory/}"
     local rsync_out=""
@@ -1443,13 +1826,19 @@ EOF
     echo "Verbinde per SFTP mit '$remote_user@$remote_host' (Port $remote_port) ..."
     echo "Bitte jetzt das SFTP-Passwort eingeben (Eingabe bleibt unsichtbar):"
 
+    # Sicherheitsnetz: Die bisherige authorized_keys wird vor dem Überschreiben auf dem Zielserver als
+    # authorized_keys.vor_backup_key aufbewahrt. Schlägt der Download aus einem anderen Grund fehl als
+    # "Datei existiert noch nicht", gehen vorhandene Schlüssel dadurch nicht verloren.
+    ssh_hostkey_checking_mode "$remote_host" "$remote_port" "$ssh_bin"
     local sftp_cmd_status=0
-    sftp -P "$remote_port" ${ssh_bin:+-S "$ssh_bin"} -o "PubkeyAuthentication=no" -o "ConnectTimeout=15" -o "StrictHostKeyChecking=accept-new" "$remote_user@$remote_host" <<EOF
+    sftp -P "$remote_port" ${ssh_bin:+-S "$ssh_bin"} -o "PubkeyAuthentication=no" -o "ConnectTimeout=15" -o "StrictHostKeyChecking=$SSH_HOSTKEY_MODE" "$remote_user@$remote_host" <<EOF
 mkdir .ssh
 chmod 700 .ssh
-get .ssh/authorized_keys $local_auth_file
-!$append_script
-put $local_auth_file .ssh/authorized_keys
+get .ssh/authorized_keys "$local_auth_file"
+!"$append_script"
+rm .ssh/authorized_keys.vor_backup_key
+rename .ssh/authorized_keys .ssh/authorized_keys.vor_backup_key
+put "$local_auth_file" .ssh/authorized_keys
 chmod 600 .ssh/authorized_keys
 bye
 EOF
@@ -1463,9 +1852,10 @@ EOF
     fi
 
     echo "-> Öffentlicher SSH-Key erfolgreich per SFTP in '.ssh/authorized_keys' hinterlegt."
+    echo "   (Die vorherige Datei liegt, falls vorhanden, als '.ssh/authorized_keys.vor_backup_key' auf dem Zielserver.)"
 
     if [ -f "$key_path" ]; then
-        if sftp -P "$remote_port" ${ssh_bin:+-S "$ssh_bin"} -o "PubkeyAuthentication=yes" -o "IdentityFile=$key_path" -o "BatchMode=yes" -o "ConnectTimeout=15" -o "StrictHostKeyChecking=accept-new" "$remote_user@$remote_host" <<< "bye" >/dev/null 2>&1; then
+        if sftp -P "$remote_port" ${ssh_bin:+-S "$ssh_bin"} -o "PubkeyAuthentication=yes" -o "IdentityFile=$key_path" -o "BatchMode=yes" -o "ConnectTimeout=15" -o "StrictHostKeyChecking=$SSH_HOSTKEY_MODE" "$remote_user@$remote_host" <<< "bye" >/dev/null 2>&1; then
             echo "  [✓ OK] Passwortloser SFTP-Login mit '$key_path' erfolgreich verifiziert!"
         else
             echo "  [⚠ WARNUNG] Key wurde hochgeladen, aber der sofortige Key-Test auf Port $remote_port schlug fehl (ggf. Port oder SSH-Zugriff beim Zielserver prüfen)." >&2
@@ -2018,12 +2408,9 @@ function suggest_project_name_from_wp() {
 
     # Optional: MySQL-Schnellabfrage für SiteURL / Blogname, falls Client installiert und erreichbar
     if [ -z "$site_url" ] && [ -n "$db_name" ] && [ -n "$db_user" ] && command -v mysql >/dev/null 2>&1; then
-        local db_host_clean="${db_host%%:*}"
-        local db_port="${db_host#*:}"
-        local port_arg=""
-        [ "$db_port" != "$db_host" ] && port_arg="-P$db_port"
+        parse_db_host "$db_host"
         local query_res
-        query_res=$(MYSQL_PWD="$db_pass" mysql -h"$db_host_clean" $port_arg -u"$db_user" "$db_name" --connect-timeout=2 -s -N -e "SELECT option_value FROM ${prefix}options WHERE option_name IN ('blogname', 'siteurl') ORDER BY option_name DESC LIMIT 2;" 2>/dev/null)
+        query_res=$(MYSQL_PWD="$db_pass" mysql "${DB_CONN_ARGS[@]}" -u"$db_user" "$db_name" --connect-timeout=2 -s -N -e "SELECT option_value FROM ${prefix}options WHERE option_name IN ('blogname', 'siteurl') ORDER BY option_name DESC LIMIT 2;" 2>/dev/null)
         if [ -n "$query_res" ]; then
             raw_name=$(echo "$query_res" | head -n 1)
         fi
@@ -2891,7 +3278,8 @@ function refresh_env_files() {
 
     env_files=()
     for candidate_env_file in "${discovered_env_files[@]}"; do
-        if [ "$(basename "$candidate_env_file")" != ".env.example" ]; then
+        # Nur echte Projektdateien: keine .env.example, keine Sicherungskopien (.bak) oder temporären Dateien
+        if [ -f "$candidate_env_file" ] && is_project_env_file "$candidate_env_file"; then
             env_files+=("$candidate_env_file")
         fi
     done
@@ -2957,7 +3345,11 @@ function run_restore_for_project() {
             echo "  $((i + 1))) ${db_names[$i]} (Host: ${db_hosts[$i]})"
         done
         read -rp "Datenbank auswählen (Nummer): " db_choice
-        restore_db_index=$((db_choice - 1))
+        if ! is_valid_project_selection "$db_choice" "${#db_names[@]}"; then
+            echo "Ungültige Auswahl." >&2
+            return 1
+        fi
+        restore_db_index=$((10#$db_choice - 1))
     fi
 
     local restore_db_host="${db_hosts[$restore_db_index]}"
@@ -2986,8 +3378,11 @@ function run_restore_for_project() {
         read -rp "Backup-Datei auswählen (Nummer oder 'm'): " backup_choice
         if [ "$backup_choice" == "m" ]; then
             read -rp "Pfad zur Backup-Datei (.sql oder .zip): " backup_file_to_restore
+        elif is_valid_project_selection "$backup_choice" "${#available_backups[@]}"; then
+            backup_file_to_restore="${available_backups[$((10#$backup_choice - 1))]}"
         else
-            backup_file_to_restore="${available_backups[$((backup_choice - 1))]}"
+            echo "Ungültige Auswahl." >&2
+            return 1
         fi
     else
         echo "  (keine automatisch gefundenen Backups)"
@@ -3028,7 +3423,15 @@ function run_restore_for_project() {
     fi
 
     echo "Importiere $sql_file_to_import in Datenbank $restore_db_name ..."
-    MYSQL_PWD="$restore_db_password" mysql -h"$restore_db_host" -u"$restore_db_user" "$restore_db_name" < "$sql_file_to_import"
+    parse_db_host "$restore_db_host"
+    local mysql_client_bin=""
+    mysql_client_bin="$(command -v mysql 2>/dev/null || command -v mariadb 2>/dev/null || true)"
+    if [ -z "$mysql_client_bin" ]; then
+        echo "Fehler: Weder 'mysql' noch 'mariadb' (Kommandozeilen-Client) ist installiert - Wiederherstellung nicht möglich." >&2
+        [ -n "$temp_extract_dir" ] && rm -rf "$temp_extract_dir"
+        return 1
+    fi
+    MYSQL_PWD="$restore_db_password" "$mysql_client_bin" "${DB_CONN_ARGS[@]}" -u"$restore_db_user" "$restore_db_name" < "$sql_file_to_import"
     local restore_result=$?
 
     [ -n "$temp_extract_dir" ] && rm -rf "$temp_extract_dir"
@@ -3445,33 +3848,31 @@ function run_pre_backup_checks() {
             local cur_u="${check_db_users[$chk_d]}"
             local cur_p="${check_db_passwords[$chk_d]}"
 
-            local cur_h_clean="${cur_h%%:*}"
-            local cur_port="${cur_h#*:}"
-            local cur_port_arg=""
-            local cur_port_num="3306"
-            if [ "$cur_port" != "$cur_h" ] && [ -n "$cur_port" ]; then
-                cur_port_arg="-P$cur_port"
-                cur_port_num="$cur_port"
-            fi
+            parse_db_host "$cur_h"
+            local cur_h_clean="$DB_CONN_HOST"
+            local cur_port_num="${DB_CONN_PORT:-3306}"
+            local cur_socket="$DB_CONN_SOCKET"
 
             local tbl_count=""
             local mysql_ping_status=1
             if command -v mysql >/dev/null 2>&1; then
-                tbl_count=$(MYSQL_PWD="$cur_p" mysql -h"$cur_h_clean" $cur_port_arg -u"$cur_u" "$cur_n" --connect-timeout=3 -s -N -e "SELECT count(*) FROM information_schema.tables WHERE table_schema = '$cur_n';" 2>/dev/null)
+                tbl_count=$(MYSQL_PWD="$cur_p" mysql "${DB_CONN_ARGS[@]}" -u"$cur_u" "$cur_n" --connect-timeout=3 -s -N -e "SELECT count(*) FROM information_schema.tables WHERE table_schema = '$cur_n';" 2>/dev/null)
                 mysql_ping_status=$?
             elif php_mysql_available; then
-                tbl_count=$(MYSQL_PWD="$cur_p" PHP_CHK_HOST="$cur_h_clean" PHP_CHK_PORT="$cur_port_num" PHP_CHK_USER="$cur_u" PHP_CHK_DB="$cur_n" php -r '
+                tbl_count=$(MYSQL_PWD="$cur_p" PHP_CHK_HOST="$cur_h_clean" PHP_CHK_PORT="$cur_port_num" PHP_CHK_SOCKET="$cur_socket" PHP_CHK_USER="$cur_u" PHP_CHK_DB="$cur_n" php -r '
                     $h=getenv("PHP_CHK_HOST"); $p=(int)getenv("PHP_CHK_PORT"); $u=getenv("PHP_CHK_USER"); $pw=getenv("MYSQL_PWD"); $d=getenv("PHP_CHK_DB");
+                    $sock=(string)getenv("PHP_CHK_SOCKET");
                     if (extension_loaded("mysqli")) {
                         mysqli_report(MYSQLI_REPORT_OFF);
-                        $m = @new mysqli($h, $u, $pw, $d, $p);
+                        $m = ($sock !== "") ? @new mysqli($h, $u, $pw, $d, $p, $sock) : @new mysqli($h, $u, $pw, $d, $p);
                         if ($m->connect_errno) exit(1);
                         $r = $m->query("SELECT count(*) FROM information_schema.tables WHERE table_schema = \"" . $m->real_escape_string($d) . "\"");
                         if ($r && ($row = $r->fetch_row())) { echo $row[0]; exit(0); }
                         exit(1);
                     }
                     try {
-                        $pdo = new PDO("mysql:host=$h;port=$p;dbname=$d;charset=utf8mb4", $u, $pw, [PDO::ATTR_TIMEOUT => 3]);
+                        $dsn = ($sock !== "") ? "mysql:unix_socket=$sock;dbname=$d;charset=utf8mb4" : "mysql:host=$h;port=$p;dbname=$d;charset=utf8mb4";
+                        $pdo = new PDO($dsn, $u, $pw, [PDO::ATTR_TIMEOUT => 3]);
                         $st = $pdo->prepare("SELECT count(*) FROM information_schema.tables WHERE table_schema = ?");
                         $st->execute([$d]);
                         echo $st->fetchColumn();
@@ -3557,11 +3958,14 @@ function convert_project_env_to_staffel() {
     local env_f="$1"
     [ -f "$env_f" ] || return 1
 
+    # Hinweis: .bak-Dateien werden von refresh_env_files/is_project_env_file ausdrücklich NICHT als Projekt behandelt
     local bak_f="${env_f}.bak"
     cp -p "$env_f" "$bak_f"
+    chmod 600 "$bak_f" 2>/dev/null || true
 
     local PROJEKT_BASIS_DATEINAME=""
     local RETENTION_MODE=""
+    local BACKUP_LIVE_TIME=""
     local KEEP_DAILY_DAYS=""
     local KEEP_WEEKLY_DAYS=""
     local KEEP_MONTHLY_DAYS=""
@@ -3613,6 +4017,7 @@ function show_retention_dry_run() {
     local KEEP_MONTHLY_DAYS=""
     local KEEP_MIN_SETS=""
     local RETENTION_REMOTE="yes"
+    local BACKUP_LIVE_TIME=""
     local SOURCE_FILES_DIR=""
     local DB_COUNT=""
 
@@ -3625,12 +4030,12 @@ function show_retention_dry_run() {
     local p_basis="${PROJEKT_BASIS_DATEINAME:-$p_name}"
     local backup_dir="$p_env_dir/$p_basis/"
 
-    local ret_mode="${RETENTION_MODE:-aus}"
-
-    local daily_days="${KEEP_DAILY_DAYS:-30}"
-    local weekly_days="${KEEP_WEEKLY_DAYS:-90}"
-    local monthly_days="${KEEP_MONTHLY_DAYS:-365}"
-    local min_sets="${KEEP_MIN_SETS:-3}"
+    resolve_retention_settings
+    local ret_mode="$RET_MODE"
+    local daily_days="$RET_DAILY"
+    local weekly_days="$RET_WEEKLY"
+    local monthly_days="$RET_MONTHLY"
+    local min_sets="$RET_MIN"
 
     local expect_files="false"
     [ -n "$SOURCE_FILES_DIR" ] && expect_files="true"
@@ -4009,13 +4414,15 @@ function verify_backup() {
         fi
 
         # mysqldump Kopfzeile prüfen
-        if ! echo "$dump_head" | grep -qE -- "(-- MySQL dump|-- MariaDB dump|mysqldump|-- Host:)"; then
+        # Hinweis: bewusst Here-Strings statt 'echo ... | grep -q' (sonst SIGPIPE/141 unter 'set -o pipefail',
+        # sobald in den ersten Zeilen eine sehr lange INSERT-Zeile steht)
+        if ! grep -qE -- "(-- MySQL dump|-- MariaDB dump|mysqldump|-- Host:)" <<< "$dump_head"; then
             echo "FEHLER: Datenbankdump '$target_file' enthält keine gültige mysqldump-Kopfzeile!" | tee -a "$log_target" >&2
             return 2
         fi
 
         # Abschlusszeile prüfen
-        if ! echo "$dump_tail" | grep -q -- "-- Dump completed"; then
+        if ! grep -q -- "-- Dump completed" <<< "$dump_tail"; then
             echo "FEHLER: Datenbankdump '$target_file' ist unvollständig (kein '-- Dump completed' am Ende)!" | tee -a "$log_target" >&2
             return 2
         fi
@@ -4118,12 +4525,16 @@ function backup_db_via_php() {
     local db_name="$5"
     local sql_file="$6"
     local log_target="$7"
+    local db_socket="${8:-}"
 
     php_mysql_available || return 127
 
+    # PHP_DUMP_DRIVER (optional, 'mysqli' oder 'pdo') erzwingt einen Treiber - wird von der Testsuite genutzt
     MYSQL_PWD="$db_password" \
     PHP_DUMP_HOST="$db_host" \
     PHP_DUMP_PORT="${db_port:-3306}" \
+    PHP_DUMP_SOCKET="$db_socket" \
+    PHP_DUMP_DRIVER="${PHP_DUMP_DRIVER:-}" \
     PHP_DUMP_USER="$db_user" \
     PHP_DUMP_DB="$db_name" \
     PHP_DUMP_OUT="$sql_file" \
@@ -4134,6 +4545,18 @@ function backup_db_via_php() {
         $pass = getenv("MYSQL_PWD");
         $db   = getenv("PHP_DUMP_DB");
         $out  = getenv("PHP_DUMP_OUT");
+        $sock = (string)getenv("PHP_DUMP_SOCKET");
+        $driver = strtolower((string)getenv("PHP_DUMP_DRIVER"));
+        $useMysqli = extension_loaded("mysqli") && $driver !== "pdo";
+        if ($driver === "mysqli" && !extension_loaded("mysqli")) {
+            fwrite(STDERR, "PHP-Dumper: Treiber mysqli angefordert, aber nicht verfügbar\n");
+            exit(1);
+        }
+
+        // Wert als SQL-Literal: NULL, Hex-Literal für Binärdaten (kein gültiges UTF-8), sonst maskierter String
+        $isBinary = function($val) {
+            return $val !== "" && preg_match("//u", $val) !== 1;
+        };
 
         $fh = @fopen($out, "wb");
         if (!$fh) {
@@ -4148,12 +4571,12 @@ function backup_db_via_php() {
             fwrite($fh, "-- ------------------------------------------------------\n\n");
             fwrite($fh, "SET NAMES utf8mb4;\n");
             fwrite($fh, "SET FOREIGN_KEY_CHECKS=0;\n");
-            fwrite($fh, "SET SQL_MODE='\''NO_AUTO_VALUE_ON_ZERO'\'';\n\n");
+            fwrite($fh, "SET SQL_MODE=\x27NO_AUTO_VALUE_ON_ZERO\x27;\n\n");
         };
 
-        if (extension_loaded("mysqli")) {
+        if ($useMysqli) {
             mysqli_report(MYSQLI_REPORT_OFF);
-            $mysqli = @new mysqli($host, $user, $pass, $db, $port);
+            $mysqli = ($sock !== "") ? @new mysqli($host, $user, $pass, $db, $port, $sock) : @new mysqli($host, $user, $pass, $db, $port);
             if ($mysqli->connect_errno) {
                 fwrite(STDERR, "PHP-Dumper (mysqli) Verbindungsfehler: " . $mysqli->connect_error . "\n");
                 fclose($fh);
@@ -4205,8 +4628,15 @@ function backup_db_via_php() {
                     foreach ($row as $idx => $val) {
                         if ($val === null) {
                             $vals[] = "NULL";
+                        } elseif ($fields[$idx]->type === 16 && ctype_digit((string)$val)) {
+                            // BIT-Spalten liefert mysqli als Dezimalzahl - als Zahl (nicht als String) schreiben
+                            $vals[] = (string)$val;
+                        } elseif ($isBinary((string)$val)) {
+                            $vals[] = "0x" . bin2hex((string)$val);
                         } else {
-                            $vals[] = "'" . $mysqli->real_escape_string((string)$val) . "'";
+                            // ACHTUNG: Dieser PHP-Code steht in einem einfach gequoteten Bash-String.
+                            // Ein einzelnes Hochkomma muss deshalb als \x27 geschrieben werden - niemals direkt!
+                            $vals[] = "\x27" . $mysqli->real_escape_string((string)$val) . "\x27";
                         }
                     }
                     $tuple = "(" . implode(",", $vals) . ")";
@@ -4237,7 +4667,9 @@ function backup_db_via_php() {
             $mysqli->close();
         } else {
             try {
-                $dsn = "mysql:host=$host;port=$port;dbname=$db;charset=utf8mb4";
+                $dsn = ($sock !== "")
+                    ? "mysql:unix_socket=$sock;dbname=$db;charset=utf8mb4"
+                    : "mysql:host=$host;port=$port;dbname=$db;charset=utf8mb4";
                 $pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
             } catch (Throwable $e) {
                 fwrite(STDERR, "PHP-Dumper (PDO) Verbindungsfehler: " . $e->getMessage() . "\n");
@@ -4264,12 +4696,28 @@ function backup_db_via_php() {
                 fwrite($fh, $crRow[1] . ";\n\n");
 
                 $stmt = $pdo->query("SELECT * FROM $qTbl", PDO::FETCH_NUM);
+                // BIT-Spalten liefert PDO als Dezimalzahl - diese müssen als Zahl (nicht als String) geschrieben werden
+                $bitCols = [];
+                for ($c = 0; $c < $stmt->columnCount(); $c++) {
+                    $meta = @$stmt->getColumnMeta($c);
+                    if (is_array($meta) && isset($meta["native_type"]) && strtoupper((string)$meta["native_type"]) === "BIT") {
+                        $bitCols[$c] = true;
+                    }
+                }
                 $batch = [];
                 $batchBytes = 0;
                 while ($row = $stmt->fetch()) {
                     $vals = [];
-                    foreach ($row as $val) {
-                        $vals[] = ($val === null) ? "NULL" : $pdo->quote((string)$val);
+                    foreach ($row as $idx => $val) {
+                        if ($val === null) {
+                            $vals[] = "NULL";
+                        } elseif (isset($bitCols[$idx]) && ctype_digit((string)$val)) {
+                            $vals[] = (string)$val;
+                        } elseif ($isBinary((string)$val)) {
+                            $vals[] = "0x" . bin2hex((string)$val);
+                        } else {
+                            $vals[] = $pdo->quote((string)$val);
+                        }
                     }
                     $tuple = "(" . implode(",", $vals) . ")";
                     $batch[] = $tuple;
@@ -4327,14 +4775,11 @@ function backup_db() {
     then
         echo "Sichern der Datenbank '$db_name' in Datei $sql_file ..." | tee -a "$log_file_name"
 
-        local db_host_clean="${db_host%%:*}"
-        local db_port="${db_host#*:}"
-        local port_arg=""
-        local db_port_num="3306"
-        if [ "$db_port" != "$db_host" ] && [ -n "$db_port" ]; then
-            port_arg="-P$db_port"
-            db_port_num="$db_port"
-        fi
+        parse_db_host "$db_host"
+        local db_host_clean="$DB_CONN_HOST"
+        local db_port_num="${DB_CONN_PORT:-3306}"
+        local db_socket="$DB_CONN_SOCKET"
+        local db_conn_args=("${DB_CONN_ARGS[@]}")
 
         local dump_bin=""
         dump_bin="$(find_mysqldump_bin || true)"
@@ -4342,7 +4787,7 @@ function backup_db() {
 
         if [ "$dump_bin" = "php-fallback" ]; then
             echo "  -> Verwende integrierten PHP-Datenbank-Dumper (MYSQLDUMP_BIN='php-fallback')." | tee -a "$log_file_name"
-            backup_db_via_php "$db_host_clean" "$db_port_num" "$db_user" "$db_password" "$db_name" "$sql_file" "$log_file_name"
+            backup_db_via_php "$db_host_clean" "$db_port_num" "$db_user" "$db_password" "$db_name" "$sql_file" "$log_file_name" "$db_socket"
             dump_status=$?
         elif [ -n "$dump_bin" ]; then
             local mysqldump_opts=(
@@ -4367,8 +4812,7 @@ function backup_db() {
 
             MYSQL_PWD="$db_password" "$dump_bin" \
                 "${mysqldump_opts[@]}" \
-                -h"$db_host_clean" \
-                $port_arg \
+                "${db_conn_args[@]}" \
                 -u"$db_user" \
                 "$db_name" > "$sql_file" 2>> "$log_file_name"
             dump_status=$?
@@ -4409,7 +4853,7 @@ function backup_db() {
                                 MYSQLDUMP_BIN="php-fallback"
                             fi
                             echo "  -> Starte Datenbank-Sicherung über PHP-Fallback ..." | tee -a "$log_file_name"
-                            backup_db_via_php "$db_host_clean" "$db_port_num" "$db_user" "$db_password" "$db_name" "$sql_file" "$log_file_name"
+                            backup_db_via_php "$db_host_clean" "$db_port_num" "$db_user" "$db_password" "$db_name" "$sql_file" "$log_file_name" "$db_socket"
                             dump_status=$?
                         fi
                         ;;
@@ -4428,7 +4872,7 @@ function backup_db() {
                             c_help="$("$custom_dump_bin" --help 2>&1 || true)"
                             [[ "$c_help" == *"--column-statistics"* ]] && c_opts+=("--column-statistics=0")
                             [[ "$c_help" == *"--set-gtid-purged"* ]] && c_opts+=("--set-gtid-purged=OFF")
-                            MYSQL_PWD="$db_password" "$custom_dump_bin" "${c_opts[@]}" -h"$db_host_clean" $port_arg -u"$db_user" "$db_name" > "$sql_file" 2>> "$log_file_name"
+                            MYSQL_PWD="$db_password" "$custom_dump_bin" "${c_opts[@]}" "${db_conn_args[@]}" -u"$db_user" "$db_name" > "$sql_file" 2>> "$log_file_name"
                             dump_status=$?
                         else
                             echo "  [FEHLER] '$custom_dump_bin' existiert nicht oder ist nicht ausführbar." | tee -a "$log_file_name" >&2
@@ -4437,7 +4881,7 @@ function backup_db() {
                 esac
             elif php_mysql_available; then
                 echo "  -> Nicht-interaktiver Modus: Weiche automatisch auf integrierten PHP-Datenbank-Dumper aus ..." | tee -a "$log_file_name"
-                backup_db_via_php "$db_host_clean" "$db_port_num" "$db_user" "$db_password" "$db_name" "$sql_file" "$log_file_name"
+                backup_db_via_php "$db_host_clean" "$db_port_num" "$db_user" "$db_password" "$db_name" "$sql_file" "$log_file_name" "$db_socket"
                 dump_status=$?
             fi
         fi
@@ -4454,7 +4898,11 @@ function backup_db() {
         echo "Nachbearbeiten der Sicherung von $sql_file ..." | tee -a "$log_file_name"
         # DEFINER bereinigen (portabel via temporärer Datei)
         local temp_sql="$sql_file.tmp.$$"
-        sed -e 's/DEFINER=[^ *]*@[^ *]*/DEFINER=CURRENT_USER/g' "$sql_file" > "$temp_sql" && mv "$temp_sql" "$sql_file"
+        # Nur Strukturzeilen anfassen (CREATE ... bzw. versionierte Kommentare /*!50013 DEFINER=... */). Datenzeilen
+        # bleiben unverändert, damit Inhalte, die zufällig 'DEFINER=...@...' enthalten, nicht verfälscht werden
+        # (neuere mariadb-dump-Versionen schreiben jede Datenzeile in eine eigene Zeile, die mit '(' beginnt).
+        # LC_ALL=C verhindert Abbrüche bei Binärdaten (BSD sed).
+        LC_ALL=C sed -e '/^\/\*![0-9]/s/DEFINER=[^ *]*@[^ *]*/DEFINER=CURRENT_USER/g' -e '/^CREATE /s/DEFINER=[^ *]*@[^ *]*/DEFINER=CURRENT_USER/g' "$sql_file" > "$temp_sql" && [ -s "$temp_sql" ] && mv "$temp_sql" "$sql_file"
         rm -f "$temp_sql"
         echo "erledigt." | tee -a "$log_file_name"
         echo | tee -a "$log_file_name"
@@ -4486,6 +4934,71 @@ function backup_db() {
     fi
 
     return ${return_value}
+}
+
+# Kennzeichnet eine Backup-Datei mit fehlgeschlagener Selbstprüfung durch die Endung ".defekt".
+# So zählt sie bei der Aufbewahrung nie als gültiger Satz, wird nicht übertragen und nach 7 Tagen entfernt.
+# Rückgabe via globale Variable MARKED_DEFECT_FILE (neuer Pfad)
+function mark_backup_file_defect() {
+    local file_path="$1"
+    local log_target="${2:-/dev/null}"
+    MARKED_DEFECT_FILE=""
+    [ -f "$file_path" ] || return 1
+    if mv -f "$file_path" "${file_path}.defekt" 2>/dev/null; then
+        MARKED_DEFECT_FILE="${file_path}.defekt"
+        echo "  -> Datei als defekt markiert: $(basename "$MARKED_DEFECT_FILE") (zählt nicht als Backup, wird nach 7 Tagen entfernt)" | tee -a "$log_target" >&2
+        return 0
+    fi
+    return 1
+}
+
+# Ermittelt zip-Ausschlussmuster für die eigenen Arbeitsordner des Skripts, falls der Skriptordner
+# innerhalb des zu sichernden Website-Ordners liegt. Rückgabe via globales Array SELF_EXCLUDE_PATTERNS
+# (leer, wenn der Skriptordner außerhalb liegt).
+function build_self_exclude_patterns() {
+    local source_dir="$1"
+    SELF_EXCLUDE_PATTERNS=()
+    [ -d "$source_dir" ] || return 0
+
+    local source_real
+    local base_real
+    source_real="$(cd "$source_dir" 2>/dev/null && pwd -P)" || return 0
+    base_real="$(cd "$basename" 2>/dev/null && pwd -P)" || return 0
+    [ -n "$source_real" ] && [ -n "$base_real" ] || return 0
+
+    local rel=""
+    if [ "$base_real" = "$source_real" ]; then
+        rel=""
+    elif [[ "$base_real" == "${source_real%/}/"* ]]; then
+        rel="${base_real#"${source_real%/}"}"      # z. B. "/backup" oder "/tools/backup"
+    else
+        return 0
+    fi
+
+    # Verankerung am letzten Pfadbestandteil des Website-Ordners, damit keine gleichnamigen
+    # Ordner an anderer Stelle der Website getroffen werden
+    # (sowohl der angegebene als auch der aufgelöste Ordnername, falls der Pfad über einen Symlink führt)
+    local anchors=("*$(basename "$source_real")${rel}")
+    local given_name
+    given_name="$(basename "${source_dir%/}")"
+    if [ -n "$given_name" ] && [ "$given_name" != "$(basename "$source_real")" ] && [ "$given_name" != "." ] && [ "$given_name" != ".." ]; then
+        anchors+=("*${given_name}${rel}")
+    fi
+
+    local anchor
+    for anchor in "${anchors[@]}"; do
+        # Backup-Ordner aller Projekte (jeweils <skriptordner>/<basisname>/<basisname>_*)
+        local env_f
+        for env_f in "$basename"/.env.*; do
+            [ -f "$env_f" ] || continue
+            is_project_env_file "$env_f" || continue
+            local other_basis=""
+            other_basis="$(sed -n "s/^PROJEKT_BASIS_DATEINAME=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" "$env_f" 2>/dev/null | tail -n 1)"
+            [ -z "$other_basis" ] && other_basis="$(project_name_from_env_file "$env_f")"
+            SELF_EXCLUDE_PATTERNS+=("${anchor}/${other_basis}/${other_basis}_*")
+        done
+        SELF_EXCLUDE_PATTERNS+=("${anchor}/log/*" "${anchor}/status/*" "${anchor}/update-runs/*" "${anchor}/.ssh/*")
+    done
 }
 
 # Führt den kompletten Backup-Ablauf für ein Projekt (eine .env-Datei) aus
@@ -4537,6 +5050,13 @@ function run_backup_for_project() {
 
     # Zuordnung auf die im Skript verwendeten Variablennamen
     projekt_basis_dateiname="${PROJEKT_BASIS_DATEINAME:-$project_name}"
+
+    # Parallele Läufe desselben Projekts verhindern (z. B. Cronjob überlappt mit manuellem Start)
+    if ! acquire_project_lock "$projekt_basis_dateiname"; then
+        echo "FEHLER: Für Projekt '$project_name' läuft bereits ein Backup (PID: ${PROJECT_LOCK_HOLDER_PID:-unbekannt}, Sperre: $basename/.${projekt_basis_dateiname}.backup.lock). Dieser Lauf wird übersprungen." >&2
+        [ "${overall_exitcode:-0}" -lt 2 ] && overall_exitcode=2
+        return 2
+    fi
 
     # Umfang für diesen Lauf bestimmen: CLI-Parameter > gespeicherter Standard > interaktive Abfrage > alles
     local run_scope="$cli_scope"
@@ -4729,6 +5249,10 @@ function run_backup_for_project() {
                         project_errors+=("Selbstprüfung für Datenbankdump '$current_db_name' fehlgeschlagen")
                         project_status="fehler"
                         project_exitcode=2
+                        # Defekte Datei kennzeichnen, damit sie später nie als gültiger Satz zählt oder übertragen wird
+                        if mark_backup_file_defect "$created_db_dump_file" "$log_file_name"; then
+                            created_files_paths[$(( ${#created_files_paths[@]} - 1 ))]="$MARKED_DEFECT_FILE"
+                        fi
                     fi
                 fi
                 echo | tee -a "$log_file_name"
@@ -4760,6 +5284,19 @@ function run_backup_for_project() {
                 local zip_target="$dateien_dateiname$dateiendung_zip"
                 echo "ZIP-Datei von Dateien im Website-Verzeichnis ($source_files_dir) erstellen: $zip_target ..." | tee -a "$log_file_name"
                 local zip_files_status=0
+
+                # Liegt der Skriptordner (und damit die Backup-Ordner) innerhalb des zu sichernden Website-Ordners,
+                # würden frühere Backups in jedes neue ZIP mit eingepackt. Diese Ordner daher automatisch ausschließen.
+                build_self_exclude_patterns "$source_files_dir"
+                if [ "${#SELF_EXCLUDE_PATTERNS[@]}" -gt 0 ]; then
+                    echo " Hinweis: Skriptordner liegt im Website-Ordner - Backup-, Log- und Statusordner des Skripts werden automatisch ausgeschlossen." | tee -a "$log_file_name"
+                    if [ "${#source_files_dir_ignore[@]}" -gt 0 ] && [ "${source_files_dir_ignore[0]}" != "" ]; then
+                        source_files_dir_ignore+=("${SELF_EXCLUDE_PATTERNS[@]}")
+                    else
+                        source_files_dir_ignore=("${SELF_EXCLUDE_PATTERNS[@]}")
+                    fi
+                fi
+
                 if [ "${#source_files_dir_ignore[@]}" -gt "0" ] && [ "${source_files_dir_ignore[0]}" != "" ]
                 then
                     echo " ausgeschlossene(r) Ordner: ${source_files_dir_ignore[*]}" | tee -a "$log_file_name"
@@ -4803,6 +5340,9 @@ function run_backup_for_project() {
                         project_errors+=("Selbstprüfung für Datei-ZIP fehlgeschlagen")
                         project_status="fehler"
                         project_exitcode=2
+                        if mark_backup_file_defect "$zip_target" "$log_file_name"; then
+                            created_files_paths[$(( ${#created_files_paths[@]} - 1 ))]="$MARKED_DEFECT_FILE"
+                        fi
                     fi
                 else
                     echo "Warnung: zip beendete mit Exit-Code $zip_files_status" | tee -a "$log_file_name" >&2
@@ -4828,19 +5368,12 @@ function run_backup_for_project() {
         echo "Dateien zu entferntem Server synchronisieren (rsync, Port $rsync_port)..." | tee -a "$log_file_name"
         echo " lokaler Ordner: $backup_destiantion" | tee -a "$log_file_name"
         echo " entfernter Ordner: $rsync_directory" | tee -a "$log_file_name"
-        local rsync_ssh_cmd="ssh -p $rsync_port -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new"
-        if [ -n "$rsync_key" ]; then
-            rsync_ssh_cmd="$rsync_ssh_cmd -i '$rsync_key' -o PubkeyAuthentication=yes"
-            [ -z "$rsync_password" ] && rsync_ssh_cmd="$rsync_ssh_cmd -o BatchMode=yes"
-        elif [ -n "$rsync_password" ]; then
-            rsync_ssh_cmd="$rsync_ssh_cmd -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1"
-        else
-            rsync_ssh_cmd="$rsync_ssh_cmd -o BatchMode=yes"
-        fi
+        build_rsync_ssh_cmd "$rsync_host" "$rsync_port" "$rsync_key" "$rsync_password"
+        local rsync_ssh_cmd="$RSYNC_SSH_CMD"
         if [ -n "$rsync_password" ]; then
-            run_with_ssh_password "$rsync_password" rsync -rltDvzr -e "$rsync_ssh_cmd" --exclude='.htaccess' --progress "$backup_destiantion" "$rsync_user@$rsync_host:$rsync_directory" 2>&1 | tee -a "$log_file_name"
+            run_with_ssh_password "$rsync_password" rsync -rltDvzr -e "$rsync_ssh_cmd" --exclude='.htaccess' --exclude='*.defekt' --exclude='*.tmp.*' --progress "$backup_destiantion" "$rsync_user@$rsync_host:$rsync_directory" 2>&1 | tee -a "$log_file_name"
         else
-            rsync -rltDvzr -e "$rsync_ssh_cmd" --exclude='.htaccess' --progress "$backup_destiantion" "$rsync_user@$rsync_host:$rsync_directory" 2>&1 | tee -a "$log_file_name"
+            rsync -rltDvzr -e "$rsync_ssh_cmd" --exclude='.htaccess' --exclude='*.defekt' --exclude='*.tmp.*' --progress "$backup_destiantion" "$rsync_user@$rsync_host:$rsync_directory" 2>&1 | tee -a "$log_file_name"
         fi
         local rsync_status="${PIPESTATUS[0]}"
 
@@ -4870,6 +5403,18 @@ function run_backup_for_project() {
         local sftp_batchfile="$basename/.${projekt_basis_dateiname}_sftp_upload_batchfile_$$"
         touch "$sftp_batchfile"
         chmod 600 "$sftp_batchfile" 2>/dev/null || true
+        register_temp_file "$sftp_batchfile"
+
+        # Vorhandene Dateien auf dem Zielserver ermitteln, damit nicht bei jedem Lauf der komplette
+        # Backup-Bestand erneut hochgeladen wird. Schlägt die Abfrage fehl, wird wie bisher alles übertragen.
+        local remote_list_ok="false"
+        if sftp_list_remote_files "$sftp_host" "$sftp_port" "$sftp_user" "$sftp_key" "$sftp_password" "$sftp_directory" "$sftp_path_to_ssh_binary"; then
+            remote_list_ok="true"
+        else
+            echo " Hinweis: Dateiliste des Zielservers nicht abrufbar - es werden alle lokalen Backup-Dateien übertragen." | tee -a "$log_file_name"
+        fi
+        local sftp_put_count=0
+        local sftp_skip_count=0
 
         if [ "$sftp_directory" != "" ]
         then
@@ -4883,31 +5428,43 @@ function run_backup_for_project() {
         for file_path in "$backup_destiantion"*; do
             [ -f "$file_path" ] || continue
             filename="$(basename "$file_path")"
-            [ "$filename" = ".htaccess" ] && continue
+            # Nur gültige Backup-Dateien dieses Projekts übertragen (keine .htaccess, keine *.defekt, keine Fremddateien)
+            parse_backup_filename "$filename" "$projekt_basis_dateiname" || continue
+
+            if [ "$remote_list_ok" = "true" ]; then
+                local local_size
+                local_size="$(get_file_size_bytes "$file_path")"
+                local already_there="false"
+                local rl_i
+                for ((rl_i=0; rl_i<${#SFTP_LIST_NAMES[@]}; rl_i++)); do
+                    if [ "${SFTP_LIST_NAMES[$rl_i]}" = "$filename" ] && [ "${SFTP_LIST_SIZES[$rl_i]}" = "$local_size" ]; then
+                        already_there="true"
+                        break
+                    fi
+                done
+                if [ "$already_there" = "true" ]; then
+                    sftp_skip_count=$((sftp_skip_count + 1))
+                    continue
+                fi
+            fi
             echo "put \"$file_path\"" >> "$sftp_batchfile"
+            sftp_put_count=$((sftp_put_count + 1))
         done
         echo "exit" >> "$sftp_batchfile"
+        echo " zu übertragen: $sftp_put_count Datei(en), bereits vollständig auf dem Zielserver: $sftp_skip_count" | tee -a "$log_file_name"
 
         # hier ist der eigentliche upload auf den backup-server
-        local sftp_upload_opts=(-o "Port=$sftp_port" -o "ConnectTimeout=15" -o "StrictHostKeyChecking=accept-new")
-        if [ -n "$sftp_key" ]; then
-            sftp_upload_opts+=(-o "PubkeyAuthentication=yes" -o "IdentityFile=$sftp_key")
+        local sftp_status=0
+        if [ "$sftp_put_count" -gt 0 ]; then
+            build_ssh_common_opts "$sftp_host" "$sftp_port" "$sftp_key" "$sftp_password" "$sftp_path_to_ssh_binary"
+            local sftp_upload_opts=("${SSH_COMMON_OPTS[@]}")
             if [ -n "$sftp_password" ]; then
-                sftp_upload_opts+=(-o "BatchMode=no")
+                run_with_ssh_password "$sftp_password" sftp ${sftp_path_to_ssh_binary:+-S "$sftp_path_to_ssh_binary"} "${sftp_upload_opts[@]}" -b "$sftp_batchfile" "$sftp_user@$sftp_host" 2>&1 | tee -a "$log_file_name"
             else
-                sftp_upload_opts+=(-o "BatchMode=yes")
+                sftp ${sftp_path_to_ssh_binary:+-S "$sftp_path_to_ssh_binary"} "${sftp_upload_opts[@]}" -b "$sftp_batchfile" "$sftp_user@$sftp_host" 2>&1 | tee -a "$log_file_name"
             fi
-        elif [ -n "$sftp_password" ]; then
-            sftp_upload_opts+=(-o "BatchMode=no" -o "PubkeyAuthentication=no" -o "NumberOfPasswordPrompts=1")
-        else
-            sftp_upload_opts+=(-o "BatchMode=yes")
+            sftp_status="${PIPESTATUS[0]}"
         fi
-        if [ -n "$sftp_password" ]; then
-            run_with_ssh_password "$sftp_password" sftp ${sftp_path_to_ssh_binary:+-S "$sftp_path_to_ssh_binary"} "${sftp_upload_opts[@]}" -b "$sftp_batchfile" "$sftp_user@$sftp_host" 2>&1 | tee -a "$log_file_name"
-        else
-            sftp ${sftp_path_to_ssh_binary:+-S "$sftp_path_to_ssh_binary"} "${sftp_upload_opts[@]}" -b "$sftp_batchfile" "$sftp_user@$sftp_host" 2>&1 | tee -a "$log_file_name"
-        fi
-        local sftp_status="${PIPESTATUS[0]}"
 
         # Wurden die Daten übertragen?
         if [ "$sftp_status" -eq 0 ]
@@ -4941,7 +5498,15 @@ function run_backup_for_project() {
         print_backup_step "Schritt 5: Lokale Bereinigung nach Übertragung" "$log_file_name"
         echo "Dateien in $backup_destiantion werden nach erfolgreicher Übertragung gelöscht ..." | tee -a "$log_file_name"
         if [ -n "$backup_destiantion" ] && [ -d "$backup_destiantion" ]; then
-            find "$backup_destiantion" -maxdepth 1 -type f ! -name '.htaccess' -delete -print | tee -a "$log_file_name"
+            # Nur die übertragenen Backup-Dateien dieses Projekts löschen - .htaccess, als defekt markierte
+            # Dateien und Fremddateien bleiben unangetastet.
+            local del_path
+            for del_path in "$backup_destiantion"*; do
+                [ -f "$del_path" ] || continue
+                if parse_backup_filename "$(basename "$del_path")" "$projekt_basis_dateiname"; then
+                    rm -f "$del_path" && echo "$del_path" | tee -a "$log_file_name"
+                fi
+            done
             local_deleted="true"
         fi
         echo "erledigt." | tee -a "$log_file_name"
@@ -4951,7 +5516,8 @@ function run_backup_for_project() {
 
     # Aufbewahrungsregeln (Retention / Großvater-Vater-Sohn) ausführen
     print_backup_step "Schritt 6: Aufbewahrungsregeln (Retention)" "$log_file_name"
-    local ret_mode="${RETENTION_MODE:-aus}"
+    resolve_retention_settings
+    local ret_mode="$RET_MODE"
 
     if [ "$ret_mode" != "staffel" ]; then
         echo "Hinweis: Aufbewahrungsmodus steht auf '$ret_mode'. Die Großvater-Vater-Sohn-Staffelung (RETENTION_MODE='staffel') ist verfügbar." | tee -a "$log_file_name"
@@ -4971,6 +5537,11 @@ function run_backup_for_project() {
         echo | tee -a "$log_file_name"
     else
         # 1. Lokale Bereinigung (nur wenn DELETE_IF_TRANSMITTED nicht aktiv war)
+        if [ "$local_deleted" == "true" ]; then
+            # Auch ohne lokale Sätze: defekt markierte Dateien und alte Logs aufräumen
+            cleanup_defect_backup_files "$backup_destiantion" "$projekt_basis_dateiname" "$log_file_name"
+            cleanup_old_project_logs "$projekt_basis_dateiname" "$( [ "$RET_DAILY" -lt 30 ] && echo 30 || echo "$RET_DAILY" )"
+        fi
         if [ "$local_deleted" != "true" ]; then
             echo "Aufbewahrungsbereinigung (Retention: Modus '$ret_mode') für lokale Backups ausführen ..." | tee -a "$log_file_name"
             apply_retention_local "$project_env_file" "false" "$log_file_name" "true"
@@ -5096,6 +5667,7 @@ EOF
     fi
 
     echo | tee -a "$log_file_name"
+    release_project_lock "$projekt_basis_dateiname"
     return "$project_exitcode"
 }
 # Wenn das Skript nur zur Einbindung von Funktionen (z.B. in Testsuites) gesourct wird, hier stoppen
@@ -5388,6 +5960,11 @@ fi
 overall_exitcode=0
 all_project_json_results=()
 
+# Temporäre Dateien und Projekt-Sperren auch bei Abbruch (Strg+C, kill, Fehler) aufräumen
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 for selected_env_file in "${selected_env_files[@]}"; do
     run_backup_for_project "$selected_env_file"
 done
@@ -5415,6 +5992,11 @@ if [ "$cli_json" == "true" ]; then
         out_json+=$'\n]'
         printf '%s\n' "$out_json" >&3
     fi
+fi
+
+# Bei --quiet eine einzeilige Zusammenfassung auf der ursprünglichen Standardausgabe ausgeben
+if [ "$cli_quiet" == "true" ] && [ "$cli_json" != "true" ]; then
+    echo "Backup beendet: ${#selected_env_files[@]} Projekt(e), Exit-Code $overall_exitcode (0=OK, 1=Warnung, 2=Fehler), Dauer $((after - before)) s" >&4
 fi
 
 exit "$overall_exitcode"

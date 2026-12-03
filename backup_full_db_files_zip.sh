@@ -2194,6 +2194,41 @@ EOF
     chmod 600 "$target_file" 2>/dev/null || true
 }
 
+# Gibt die Standard-Ausschlussmuster für WordPress (Caches, Backup-Plugins, Logs, VCS, OS-Metadaten) zeilenweise aus
+function get_default_wp_ignore_patterns() {
+    printf '%s\n' \
+        '*/wp-content/cache/*' \
+        '*/wp-content/uploads/cache/*' \
+        '*/wp-content/updraft/*' \
+        '*/wp-content/backups/*' \
+        '*/wp-content/backupwordpress-*/*' \
+        '*/wp-content/uploads/backwpup*/*' \
+        '*/wp-content/backwpup*/*' \
+        '*/wp-content/ai1wm-backups/*' \
+        '*/wp-content/plugins/all-in-one-wp-migration/storage/*' \
+        '*/wp-content/backups-dup-lite/*' \
+        '*/wp-content/backups-dup-pro/*' \
+        '*/wp-content/wpvividbackups/*' \
+        '*/wp-content/uploads/wp-staging/backups/*' \
+        '*/wp-content/uploads/wp-clone/*' \
+        '*/wp-content/uploads/backupbuddy_backups/*' \
+        '*/wp-content/uploads/pb_backupbuddy/*' \
+        '*/wp-content/uploads/snapshots/*' \
+        '*/wp-content/backuply/*' \
+        '*/wp-content/boldgrid_backup/*' \
+        '*/wp-content/uploads/wp-time-capsule/*' \
+        '*/wp-content/uploads/backup-guard/*' \
+        '*/wp-content/wflogs/*' \
+        '*/wp-content/debug.log' \
+        '*/error_log' \
+        '*/*.log' \
+        '*/.git/*' \
+        '*/.svn/*' \
+        '*/node_modules/*' \
+        '*/.DS_Store' \
+        '*/Thumbs.db'
+}
+
 # Sucht in einem angegebenen Verzeichnis nach WordPress-Installationen und richtet diese ein
 function scan_and_setup_wordpress_sites() {
     local default_scan_dir="${1:-..}"
@@ -2357,8 +2392,14 @@ function scan_and_setup_wordpress_sites() {
         wp_ignore_choice=${wp_ignore_choice:-J}
         local source_files_dir_ignore_literal=""
         if [[ "$wp_ignore_choice" =~ ^[jJyY]$ ]]; then
-            source_files_dir_ignore_literal="'*/wp-content/cache/*' '*/wp-content/uploads/cache/*' '*/wp-content/updraft/*' '*/wp-content/backups/*' '*/wp-content/ai1wm-backups/*' '*/wp-content/uploads/wp-clone/*' '*/wp-content/uploads/backupbuddy_backups/*' '*/wp-content/uploads/snapshots/*' '*/wp-content/wflogs/*' '*/wp-content/debug.log' '*/error_log' '*/*.log' '*/.git/*' '*/.svn/*' '*/node_modules/*' '*/.DS_Store' '*/Thumbs.db'"
-            echo " -> Ausschlüsse gesetzt: Cache, Upload-Caches, Backup-Plugins, Debug-/Error-Logs, .git, .DS_Store"
+            local def_pat=""
+            while IFS= read -r def_pat; do
+                [ -n "$def_pat" ] || continue
+                local escaped_def_pat=${def_pat//\'/\'\\\'\'}
+                source_files_dir_ignore_literal+=" '$escaped_def_pat'"
+            done <<< "$(get_default_wp_ignore_patterns)"
+            source_files_dir_ignore_literal="${source_files_dir_ignore_literal# }"
+            echo " -> Ausschlüsse gesetzt: Cache, Upload-Caches, Backup-Plugins (u.a. BackWPup, Updraft, Duplicator, WPvivid, Ai1wm), Debug-/Error-Logs, .git, .DS_Store"
         fi
 
         echo
@@ -2612,25 +2653,10 @@ function run_setup_assistant() {
                         read -rp "Standard-Ausschlussmuster für WordPress (Cache, Backups, Logs, .DS_Store) anwenden? (J/n) [J]: " wp_ignore_choice
                         wp_ignore_choice=${wp_ignore_choice:-J}
                         if [[ "$wp_ignore_choice" =~ ^[jJyY]$ ]]; then
-                            source_files_dir_ignore_patterns=(
-                                '*/wp-content/cache/*'
-                                '*/wp-content/uploads/cache/*'
-                                '*/wp-content/updraft/*'
-                                '*/wp-content/backups/*'
-                                '*/wp-content/ai1wm-backups/*'
-                                '*/wp-content/uploads/wp-clone/*'
-                                '*/wp-content/uploads/backupbuddy_backups/*'
-                                '*/wp-content/uploads/snapshots/*'
-                                '*/wp-content/wflogs/*'
-                                '*/wp-content/debug.log'
-                                '*/error_log'
-                                '*/*.log'
-                                '*/.git/*'
-                                '*/.svn/*'
-                                '*/node_modules/*'
-                                '*/.DS_Store'
-                                '*/Thumbs.db'
-                            )
+                            local def_pat=""
+                            while IFS= read -r def_pat; do
+                                [ -n "$def_pat" ] && source_files_dir_ignore_patterns+=("$def_pat")
+                            done <<< "$(get_default_wp_ignore_patterns)"
                         fi
                     fi
                 fi

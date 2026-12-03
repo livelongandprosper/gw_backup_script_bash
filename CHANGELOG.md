@@ -104,6 +104,8 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 - **Strato- / SunOS-Kompatibilität ohne `/dev/fd` und GNU-`find`-Erweiterungen (`backup_full_db_files_zip.sh`, `update_wp.sh`):**
   - Alle Process-Substitution-Schleifen (`< <(...)`, die auf Strato/SunOS zu `/dev/fd/63: No such file or directory` führten) wurden in beiden Skripten durch Here-Strings (`<<<`) ersetzt.
   - Die neue reine Bash-Suchfunktion `scan_wp_configs_portable()` ersetzt `find -L ... -maxdepth ... -print0` bei der WordPress-Ordnersuche und im Auto-Scan, sodass `wp-config.php` auch auf Systemen ohne GNU/BSD-`find`-Optionen (z. B. Strato/SunOS) zuverlässig gefunden wird; zudem besitzen die Upload- und Hidden-PHP-Prüfungen in `run_pre_backup_checks()` nun Fallbacks für `find` ohne `-maxdepth`.
+- **Erweiterte Standard-Ausschlüsse für WordPress-Backup-Plugins (`backup_full_db_files_zip.sh`):**
+  - Standard-Ausschlussmuster in `get_default_wp_ignore_patterns()` zentralisiert und für BackWPup (`*/wp-content/uploads/backwpup*/*`, `*/wp-content/backwpup*/*` für v3/v4/v5) sowie weitere gängige Backup-Plugins (Duplicator Lite/Pro, WPvivid, WP STAGING, All-in-One WP Migration Storage, Backuply, Solid Backups/BackupBuddy `pb_backupbuddy`, BoldGrid Total Upkeep, WP Time Capsule, Backup Guard, BackUpWordPress) erweitert.
 
 ---
 

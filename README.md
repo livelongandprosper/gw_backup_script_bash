@@ -89,6 +89,7 @@ Fertig! Danach können Backups und Updates jederzeit interaktiv per Menü oder a
 - eine gesicherte Datenbank kann interaktiv wieder eingespielt werden (`--restore`)
 - beim Einrichten eines Projekts kann optional die Größe des zu sichernden Datenordners angezeigt werden
 - beim Aufruf ohne Parameter im Terminal erscheint ein interaktives Hauptmenü mit allen Aktionen
+- **Selbst-Aktualisierung** auf die neueste getaggte Version mit `--self-update` (siehe unten)
 
 ---
 
@@ -329,11 +330,43 @@ Das Skript ist so konzipiert, dass es sowohl **außerhalb des Webroots** (empfoh
    - Dateilisten für sftp werden sicher per Shell-Globbing verarbeitet (kein fehleranfälliges `ls`-Parsing bei Leer- oder Sonderzeichen).
    - Bereinigungen nach erfolgreicher Übertragung (`DELETE_IF_TRANSMITTED`) sowie die Aufbewahrungsbereinigung (`RETENTION_MODE` / `staffel` / `tage`) erfolgen gezielt unter Ausschluss der Schutzdateien (`.htaccess`).
 
+### Skript aktualisieren (`--self-update`) ###
+
+```
+./backup_full_db_files_zip.sh --check-update          # nur prüfen (0 = aktuell, 1 = neuere Version, 2 = Fehler)
+./backup_full_db_files_zip.sh --self-update           # prüfen, Änderungen anzeigen, nachfragen, aktualisieren
+./backup_full_db_files_zip.sh --self-update --yes     # ohne Rückfrage
+./backup_full_db_files_zip.sh --self-update-rollback  # vorherige Version wiederherstellen
+./backup_full_db_files_zip.sh --version
+```
+
+- Installiert werden ausschließlich **getaggte** Versionen (`vX.Y.Z`) aus dem öffentlichen GitHub-Repository, nie der Stand von `main`.
+- Aktualisiert wird nur auf ausdrücklichen Aufruf. Im Cronjob wird weder geprüft noch aktualisiert; bei manuellem Aufruf im Terminal erscheint lediglich ein Hinweis auf eine neuere Version.
+- `backup_full_db_files_zip.sh` und (falls vorhanden) `update_wp.sh` werden gemeinsam ersetzt. Konfigurationen (`.env.*`, `.update.*`, `.gotenberg`) bleiben unberührt.
+- Jede Datei wird vor dem Austausch geprüft (`bash -n`, Versionsnummer passt zum Tag, Probelauf). Die bisherige Version liegt danach in `.vorversion/`.
+- In einem Git-Arbeitsverzeichnis und während eines laufenden Backups wird nicht aktualisiert.
+
+**Eine Version veröffentlichen** (erst dann sehen die Server sie):
+
+```
+# 1. SCRIPT_VERSION im Skript und CHANGELOG.md auf die neue Version setzen
+# 2. Beide Testsuiten müssen grün sein
+./test_retention_suite.sh && ./test_backup_suite.sh
+# 3. Committen, taggen (Tag = "v" + SCRIPT_VERSION) und beides pushen
+git commit -am "Version 2.4.0"
+git tag -a v2.4.0 -m "Version 2.4.0"
+git push GitHub main v2.4.0
+```
+
+Ein Tag ist das Versprechen „getestet“. Ein einmal veröffentlichtes Tag wird nicht verschoben – bei einem Fehler
+kommt eine neue Version. Ältere Installationen ohne `--self-update` (vor 2.4.0) müssen einmalig von Hand
+aktualisiert werden.
+
 ### Tests ###
 
 ```
 ./test_retention_suite.sh     # Aufbewahrung (19 Tests, benötigt weder Datenbank noch Netzwerk)
-./test_backup_suite.sh        # Backup, Restore, Selbstprüfung, Sperren, SFTP/rsync (31 Tests)
+./test_backup_suite.sh        # Backup, Restore, Selbstprüfung, Sperren, SFTP/rsync, Self-Update (37 Tests)
 ```
 
 `test_backup_suite.sh` legt eine eigene Testdatenbank `backuptest_<pid>` an, sichert sie mit jedem

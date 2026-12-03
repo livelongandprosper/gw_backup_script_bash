@@ -16,6 +16,9 @@
 # Die SFTP-/rsync-Tests starten einen eigenen, privaten sshd auf 127.0.0.1 (ohne root-Rechte, nur
 # Key-Login des aktuellen Benutzers). Fehlt sshd/sftp, werden diese Tests übersprungen.
 #
+# Hinweis: Das Hauptskript ist nicht für "set -u" geschrieben. Wird es hier in einer Subshell eingebunden,
+# steht davor immer "set +u" (unter Bash 3.2 auf macOS bricht "set -u" sonst bei leeren Arrays ab).
+#
 # Aufruf einzelner Tests:  ./test_backup_suite.sh <teil-des-testnamens> [...]
 # Exit-Code: 0 = alle ausgeführten Tests bestanden, 1 = mindestens ein Test fehlgeschlagen
 
@@ -461,6 +464,7 @@ t_php_code_intakt() {
     mkdir -p "$captured"
     (
         cd "$dir" || exit 1
+        set +u
         # shellcheck source=/dev/null
         source ./backup_full_db_files_zip.sh --source-only >/dev/null 2>&1
         PHP_CAPTURE_N=0
@@ -493,6 +497,7 @@ t_php_code_intakt() {
 
 t_parse_db_host() {
     (
+        set +u
         # shellcheck source=/dev/null
         source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1 || exit 1
         check() {
@@ -519,6 +524,7 @@ t_projektdateien_erkennung() {
     local got
     got="$(
         cd "$dir" || exit 1
+        set +u
         # shellcheck source=/dev/null
         source ./backup_full_db_files_zip.sh --source-only >/dev/null 2>&1
         refresh_env_files
@@ -545,6 +551,7 @@ EOF
     chmod +x "$dir/fakebin/ssh" "$dir/fakebin/ssh-keygen"
     local modern old
     modern="$(
+        set +u
         # shellcheck source=/dev/null
         source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
         build_ssh_common_opts "127.0.0.1" "22" "" "" ""
@@ -552,6 +559,7 @@ EOF
     )"
     old="$(
         PATH="$dir/fakebin:$PATH"
+        set +u
         # shellcheck source=/dev/null
         source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
         build_ssh_common_opts "127.0.0.1" "22" "" "" ""
@@ -586,6 +594,7 @@ verify_rc() {
     # verify_rc <datei> <typ> [prefix] [vorherige-datei]
     local rc=0
     (
+        set +u
         # shellcheck source=/dev/null
         source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1 || exit 99
         verify_backup "$1" "$2" "test" "${3:-}" "${4:-}" "/dev/null" >/dev/null 2>&1
@@ -651,7 +660,7 @@ t_roundtrip_mysqldump() {
     need_db || return $?
     # Maßgeblich ist, ob das Skript selbst ein Dump-Werkzeug findet (inkl. seiner Sonderpfade)
     local found_bin
-    found_bin="$( source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; find_mysqldump_bin 2>/dev/null || true )"
+    found_bin="$( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; find_mysqldump_bin 2>/dev/null || true )"
     [ -n "$found_bin" ] && [ "$found_bin" != "php-fallback" ] || { skip "weder mysqldump noch mariadb-dump gefunden"; return $?; }
     local dir
     dir="$(new_workdir rt_mysqldump)"
@@ -1307,6 +1316,292 @@ EOF
 }
 
 # ===========================================================================
+# Teil G: Selbst-Aktualisierung (Self-Update)
+# ===========================================================================
+# Als "Repository" dient ein lokaler Ordner, der per file:// angesprochen wird (benötigt curl).
+
+need_curl() {
+    command -v curl >/dev/null 2>&1 || skip "curl nicht installiert (für file://-Testquelle nötig)"
+}
+
+installed_version() {
+    sed -n "s/^SCRIPT_VERSION='\([0-9][0-9.]*\)'.*/\1/p" "$MAIN_SCRIPT" | head -n 1
+}
+
+file_sum() {
+    cksum < "$1" | awk '{print $1 "-" $2}'
+}
+
+# Legt eine Test-Quelle an: make_update_source <ordner> <tag> [<tag> ...]
+# Für jedes Tag wird eine Kopie des Skripts mit passender SCRIPT_VERSION abgelegt.
+make_update_source() {
+    local src="$1"
+    shift
+    mkdir -p "$src/raw"
+    {
+        echo "["
+        local t first=1
+        for t in "$@"; do
+            [ "$first" -eq 1 ] || echo "  ,"
+            first=0
+            echo "  {"
+            echo "    \"name\": \"$t\","
+            echo "    \"commit\": { \"sha\": \"0000000000000000000000000000000000000000\", \"url\": \"https://example.invalid/x\" }"
+            echo "  }"
+        done
+        echo "]"
+    } > "$src/tags.json"
+    local t
+    for t in "$@"; do
+        mkdir -p "$src/raw/$t"
+        sed "s/^SCRIPT_VERSION='[0-9.]*'/SCRIPT_VERSION='${t#v}'/" "$MAIN_SCRIPT" > "$src/raw/$t/backup_full_db_files_zip.sh"
+        printf '#!/bin/bash\n# update_wp %s\necho "update_wp %s"\n' "$t" "$t" > "$src/raw/$t/update_wp.sh"
+        printf '# Changelog\n\n## [%s] - 2099-01-01\n\n### Behoben\n- Testeintrag fuer %s\n\n## [0.0.1] - 2000-01-01\n\n- uralt\n' "${t#v}" "$t" > "$src/raw/$t/CHANGELOG.md"
+    done
+}
+
+# Führt das Skript mit der Test-Quelle aus: run_update <arbeitsordner> <quelle> <argumente...>
+run_update() {
+    local dir="$1"
+    local src="$2"
+    shift 2
+    ( cd "$dir" && BACKUP_UPDATE_API_URL="file://$src/tags.json" BACKUP_UPDATE_RAW_BASE="file://$src/raw" bash ./backup_full_db_files_zip.sh "$@" < /dev/null )
+}
+
+# Arbeitsordner wie auf einem Kundenserver: beide Skripte, eine Projekt-Konfiguration, kein .git
+new_update_workdir() {
+    local dir
+    dir="$(new_workdir "$1")"
+    printf '#!/bin/bash\n# update_wp alt\necho "update_wp alt"\n' > "$dir/update_wp.sh"
+    chmod 700 "$dir/update_wp.sh"
+    echo "DB_COUNT='0'" | write_env "$dir" "kunde"
+    echo "# Changelog alt" > "$dir/CHANGELOG.md"
+    echo "$dir"
+}
+
+t_update_versionsvergleich() {
+    (
+        set +u
+        # shellcheck source=/dev/null
+        source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1 || exit 1
+        newer() { version_is_newer "$1" "$2" || { echo "    FEHLER: $1 sollte neuer sein als $2" >&2; exit 1; }; }
+        not_newer() { if version_is_newer "$1" "$2"; then echo "    FEHLER: $1 darf nicht neuer sein als $2" >&2; exit 1; fi; }
+        newer "2.4.1" "2.4.0"
+        newer "v2.10.0" "2.9.9"
+        newer "3.0.0" "v2.99.99"
+        newer "2.4.10" "2.4.9"
+        not_newer "2.4.0" "2.4.0"
+        not_newer "2.3.9" "2.4.0"
+        not_newer "v1.99.0" "2.0.0"
+        not_newer "2.4.08" "2.4.9"
+        for ok in "2.4.0" "v2.4.0" "10.20.30"; do
+            is_release_version "$ok" || { echo "    FEHLER: '$ok' sollte als Version gelten" >&2; exit 1; }
+        done
+        for bad in "main" "v2.4" "2.4.0-beta" "v2.4.0.1" "nightly" "" "v2.4.x" "../../etc"; do
+            if is_release_version "$bad"; then echo "    FEHLER: '$bad' darf nicht als Version gelten" >&2; exit 1; fi
+        done
+    )
+}
+
+t_update_neuestes_tag() {
+    need_curl || return $?
+    local src="$TEST_TMP/upd_tags"
+    make_update_source "$src" "v2.9.0" "v2.10.1" "v2.10.0"
+    # Zusätzliche Tags, die keine Veröffentlichung sind, müssen ignoriert werden
+    sed -i.bak 's/^\[$/[ { "name": "nightly" }, { "name": "v99.0.0-beta" }, { "name": "v3" },/' "$src/tags.json"
+    local got
+    got="$(
+        set +u
+        export BACKUP_UPDATE_API_URL="file://$src/tags.json"
+        # shellcheck source=/dev/null
+        source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1
+        fetch_latest_release_tag 5
+        echo "$?|$SELF_UPDATE_LATEST_TAG"
+    )"
+    [ "$got" = "0|v2.10.1" ] || { fail "Neuestes Tag: '$got' (erwartet '0|v2.10.1')"; return 1; }
+
+    # Einzeilige (minifizierte) Antwort
+    echo '[{"name":"v1.0.0","commit":{"sha":"a"}},{"name":"v1.2.0","commit":{"sha":"b"}}]' > "$src/mini.json"
+    got="$(
+        set +u
+        export BACKUP_UPDATE_API_URL="file://$src/mini.json"
+        # shellcheck source=/dev/null
+        source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1
+        fetch_latest_release_tag 5
+        echo "$?|$SELF_UPDATE_LATEST_TAG"
+    )"
+    [ "$got" = "0|v1.2.0" ] || { fail "Minifizierte Tag-Liste: '$got'"; return 1; }
+
+    # Keine Versions-Tags -> 2, Quelle nicht erreichbar -> 1
+    echo '[ { "name": "nightly" } ]' > "$src/leer.json"
+    got="$(
+        set +u
+        export BACKUP_UPDATE_API_URL="file://$src/leer.json"
+        # shellcheck source=/dev/null
+        source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1
+        fetch_latest_release_tag 5
+        echo "$?"
+    )"
+    [ "$got" = "2" ] || { fail "Ohne Versions-Tags: Rückgabe '$got' statt 2"; return 1; }
+    got="$(
+        set +u
+        export BACKUP_UPDATE_API_URL="file://$src/gibt_es_nicht.json"
+        # shellcheck source=/dev/null
+        source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1
+        fetch_latest_release_tag 5
+        echo "$?"
+    )"
+    [ "$got" = "1" ] || { fail "Quelle nicht erreichbar: Rückgabe '$got' statt 1"; return 1; }
+}
+
+t_update_pruefen() {
+    need_curl || return $?
+    local cur
+    cur="$(installed_version)"
+    [ -n "$cur" ] || { fail "SCRIPT_VERSION im Skript nicht gefunden"; return 1; }
+    [ "$(bash "$MAIN_SCRIPT" --version)" = "backup_full_db_files_zip.sh $cur" ] || { fail "--version gibt nicht '$cur' aus"; return 1; }
+
+    local dir src rc out
+    dir="$(new_update_workdir upd_check)"
+    src="$TEST_TMP/upd_check_src"
+    make_update_source "$src" "v99.1.0"
+    rc=0; out="$(run_update "$dir" "$src" --check-update 2>&1)" || rc=$?
+    [ "$rc" -eq 1 ] || { echo "$out"; fail "--check-update bei neuerer Version: Exit-Code $rc statt 1"; return 1; }
+    [[ "$out" == *"99.1.0"* ]] || { fail "--check-update nennt die neue Version nicht"; return 1; }
+
+    src="$TEST_TMP/upd_check_src_gleich"
+    make_update_source "$src" "v$cur" "v0.0.9"
+    rc=0; out="$(run_update "$dir" "$src" --check-update 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || { echo "$out"; fail "--check-update bei aktueller Version: Exit-Code $rc statt 0"; return 1; }
+
+    rc=0; run_update "$dir" "$TEST_TMP/gibt_es_nicht" --check-update >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { fail "--check-update ohne erreichbare Quelle: Exit-Code $rc statt 2"; return 1; }
+    [ "$(bash "$dir/backup_full_db_files_zip.sh" --version)" = "backup_full_db_files_zip.sh $cur" ] || fail "--check-update hat das Skript verändert"
+}
+
+t_self_update_und_rollback() {
+    need_curl || return $?
+    local cur dir src rc out
+    cur="$(installed_version)"
+    dir="$(new_update_workdir upd_ok)"
+    src="$TEST_TMP/upd_ok_src"
+    make_update_source "$src" "v99.2.0" "v99.1.0"
+    local env_before
+    env_before="$(file_sum "$dir/.env.kunde")"
+
+    rc=0; out="$(run_update "$dir" "$src" --self-update --yes 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || { echo "$out" | tail -n 15; fail "--self-update --yes endete mit $rc"; return 1; }
+    [ "$(bash "$dir/backup_full_db_files_zip.sh" --version)" = "backup_full_db_files_zip.sh 99.2.0" ] || { fail "Nach dem Update läuft nicht Version 99.2.0"; return 1; }
+    [ -x "$dir/backup_full_db_files_zip.sh" ] || { fail "Neues Skript ist nicht ausführbar"; return 1; }
+    cmp -s "$dir/backup_full_db_files_zip.sh" "$src/raw/v99.2.0/backup_full_db_files_zip.sh" || { fail "Installierte Datei entspricht nicht dem Tag v99.2.0"; return 1; }
+    grep -q "update_wp v99.2.0" "$dir/update_wp.sh" || { fail "update_wp.sh wurde nicht mit aktualisiert"; return 1; }
+    [ -x "$dir/update_wp.sh" ] || { fail "update_wp.sh ist nicht ausführbar"; return 1; }
+    grep -q "Testeintrag fuer v99.2.0" "$dir/CHANGELOG.md" || { fail "CHANGELOG.md wurde nicht aktualisiert"; return 1; }
+    [[ "$out" == *"Testeintrag fuer v99.2.0"* ]] || { fail "Änderungsübersicht wurde nicht angezeigt"; return 1; }
+    [[ "$out" != *"uralt"* ]] || { fail "Änderungsübersicht zeigt auch ältere Versionen"; return 1; }
+    # Vorversion gesichert, Konfiguration unberührt, keine Reste
+    cmp -s "$dir/.vorversion/backup_full_db_files_zip.sh" "$MAIN_SCRIPT" || { fail "Vorversion wurde nicht korrekt gesichert"; return 1; }
+    grep -q "update_wp alt" "$dir/.vorversion/update_wp.sh" || { fail "Vorversion von update_wp.sh fehlt"; return 1; }
+    [ "$(cat "$dir/.vorversion/VERSION")" = "$cur" ] || { fail "VERSION der Vorversion falsch"; return 1; }
+    [ -f "$dir/.vorversion/.htaccess" ] || { fail "Ordner .vorversion ist nicht per .htaccess geschützt"; return 1; }
+    [ "$env_before" = "$(file_sum "$dir/.env.kunde")" ] || { fail "Projekt-Konfiguration wurde verändert"; return 1; }
+    ls -d "$dir"/.self_update_tmp.* >/dev/null 2>&1 && { fail "Temporärer Update-Ordner blieb liegen"; return 1; }
+
+    # Zweiter Aufruf: bereits aktuell, nichts passiert
+    rc=0; out="$(run_update "$dir" "$src" --self-update --yes 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] && [[ "$out" == *"aktuell"* ]] || { fail "Zweiter Update-Aufruf meldet nicht 'aktuell' (Exit $rc)"; return 1; }
+    [ "$(cat "$dir/.vorversion/VERSION")" = "$cur" ] || { fail "Zweiter Aufruf hat die Vorversion überschrieben"; return 1; }
+
+    # Die neue Version muss weiterhin arbeiten (Backup-Lauf ohne Datenbank und Dateien)
+    rc=0; ( cd "$dir" && bash ./backup_full_db_files_zip.sh --project=kunde < /dev/null >/dev/null 2>&1 ) || rc=$?
+    [ "$rc" -eq 0 ] || { fail "Backup-Lauf mit der aktualisierten Version endete mit $rc"; return 1; }
+
+    # Rollback
+    rc=0; out="$(run_update "$dir" "$src" --self-update-rollback 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || { echo "$out" | tail -n 8; fail "--self-update-rollback endete mit $rc"; return 1; }
+    cmp -s "$dir/backup_full_db_files_zip.sh" "$MAIN_SCRIPT" || { fail "Rollback hat die Vorversion nicht wiederhergestellt"; return 1; }
+    grep -q "update_wp alt" "$dir/update_wp.sh" || { fail "Rollback hat update_wp.sh nicht wiederhergestellt"; return 1; }
+    [ -x "$dir/backup_full_db_files_zip.sh" ] || { fail "Skript nach Rollback nicht ausführbar"; return 1; }
+    return 0
+}
+
+# Jede Art von defektem Download muss abgelehnt werden - das installierte Skript bleibt unverändert
+t_self_update_lehnt_defekte_downloads_ab() {
+    need_curl || return $?
+    local dir src rc
+    local variant
+    for variant in syntaxfehler falsche_version fehlerseite leer update_wp_fehlt update_wp_defekt; do
+        dir="$(new_update_workdir "upd_bad_$variant")"
+        src="$TEST_TMP/upd_bad_src_$variant"
+        make_update_source "$src" "v99.3.0"
+        case "$variant" in
+            syntaxfehler)     printf '\nif then fi ((( kaputt\n' >> "$src/raw/v99.3.0/backup_full_db_files_zip.sh" ;;
+            falsche_version)  sed -i.bak "s/^SCRIPT_VERSION='99.3.0'/SCRIPT_VERSION='98.0.0'/" "$src/raw/v99.3.0/backup_full_db_files_zip.sh" ;;
+            fehlerseite)      echo "<html><body>404: Not Found</body></html>" > "$src/raw/v99.3.0/backup_full_db_files_zip.sh" ;;
+            leer)             : > "$src/raw/v99.3.0/backup_full_db_files_zip.sh" ;;
+            update_wp_fehlt)  mv "$src/raw/v99.3.0/update_wp.sh" "$src/raw/v99.3.0/update_wp.sh.weg" ;;
+            update_wp_defekt) printf '#!/bin/bash\nif then ((( kaputt\n' > "$src/raw/v99.3.0/update_wp.sh" ;;
+        esac
+        rc=0
+        run_update "$dir" "$src" --self-update --yes >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || { fail "Variante '$variant': Exit-Code $rc statt 2"; return 1; }
+        cmp -s "$dir/backup_full_db_files_zip.sh" "$MAIN_SCRIPT" || { fail "Variante '$variant': installiertes Skript wurde verändert"; return 1; }
+        grep -q "update_wp alt" "$dir/update_wp.sh" || { fail "Variante '$variant': update_wp.sh wurde verändert"; return 1; }
+        [ ! -e "$dir/.vorversion" ] || { fail "Variante '$variant': Vorversion wurde angelegt, obwohl nichts getauscht wurde"; return 1; }
+        ls -d "$dir"/.self_update_tmp.* >/dev/null 2>&1 && { fail "Variante '$variant': temporärer Ordner blieb liegen"; return 1; }
+    done
+    return 0
+}
+
+t_self_update_schutzbedingungen() {
+    need_curl || return $?
+    local dir src rc out
+    src="$TEST_TMP/upd_guard_src"
+    make_update_source "$src" "v99.4.0"
+
+    # 1. Ohne --yes und ohne Terminal: Abbruch (kein unbeaufsichtigtes Update aus Versehen, z. B. im Cronjob)
+    dir="$(new_update_workdir upd_guard_noyes)"
+    rc=0; run_update "$dir" "$src" --self-update >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || { fail "Ohne --yes und ohne Terminal: Exit-Code $rc statt 1"; return 1; }
+    cmp -s "$dir/backup_full_db_files_zip.sh" "$MAIN_SCRIPT" || { fail "Ohne Bestätigung wurde aktualisiert"; return 1; }
+    ls -d "$dir"/.self_update_tmp.* >/dev/null 2>&1 && { fail "Temporärer Ordner blieb nach Abbruch liegen"; return 1; }
+
+    # 2. Git-Arbeitsverzeichnis: wird nie per Self-Update überschrieben
+    dir="$(new_update_workdir upd_guard_git)"
+    mkdir "$dir/.git"
+    rc=0; out="$(run_update "$dir" "$src" --self-update --yes 2>&1)" || rc=$?
+    [ "$rc" -eq 2 ] || { fail "Git-Arbeitsverzeichnis: Exit-Code $rc statt 2"; return 1; }
+    [[ "$out" == *"git pull"* ]] || { fail "Hinweis auf 'git pull' fehlt"; return 1; }
+    cmp -s "$dir/backup_full_db_files_zip.sh" "$MAIN_SCRIPT" || { fail "Git-Arbeitsverzeichnis wurde überschrieben"; return 1; }
+
+    # 3. Laufendes Backup: kein Austausch währenddessen
+    dir="$(new_update_workdir upd_guard_lock)"
+    sleep 60 &
+    local holder=$!
+    mkdir "$dir/.kunde.backup.lock"
+    echo "$holder" > "$dir/.kunde.backup.lock/pid.lock"
+    rc=0; run_update "$dir" "$src" --self-update --yes >/dev/null 2>&1 || rc=$?
+    kill "$holder" >/dev/null 2>&1; wait "$holder" 2>/dev/null
+    [ "$rc" -eq 2 ] || { fail "Laufendes Backup: Exit-Code $rc statt 2"; return 1; }
+    cmp -s "$dir/backup_full_db_files_zip.sh" "$MAIN_SCRIPT" || { fail "Während eines laufenden Backups wurde aktualisiert"; return 1; }
+
+    # 4. Quelle nicht erreichbar / keine Tags: Fehler, nichts verändert
+    dir="$(new_update_workdir upd_guard_offline)"
+    rc=0; run_update "$dir" "$TEST_TMP/gibt_es_nicht" --self-update --yes >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { fail "Quelle nicht erreichbar: Exit-Code $rc statt 2"; return 1; }
+    cmp -s "$dir/backup_full_db_files_zip.sh" "$MAIN_SCRIPT" || { fail "Ohne Quelle wurde das Skript verändert"; return 1; }
+
+    # 5. Rollback ohne Vorversion: Fehler
+    rc=0; run_update "$dir" "$src" --self-update-rollback >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { fail "Rollback ohne Vorversion: Exit-Code $rc statt 2"; return 1; }
+
+    # 6. Kein Hinweis und keine Netzabfrage in normalen, nicht-interaktiven Läufen (Cron)
+    out="$( cd "$dir" && BACKUP_UPDATE_API_URL="file://$src/tags.json" bash ./backup_full_db_files_zip.sh --project=kunde < /dev/null 2>&1 )"
+    [[ "$out" != *"Hinweis: Version"* ]] || { fail "Update-Hinweis erscheint im nicht-interaktiven Lauf"; return 1; }
+    return 0
+}
+
+# ===========================================================================
 # Ausführung
 # ===========================================================================
 
@@ -1352,6 +1647,14 @@ run_test "rsync-Upload und Aufbewahrung auf beiden Zielen" t_rsync_upload_und_au
 
 echo "--- Teil F: Komplettlauf ---"
 run_test "DB + Dateien + SFTP + Staffel-Aufbewahrung + JSON" t_komplettlauf
+
+echo "--- Teil G: Selbst-Aktualisierung ---"
+run_test "Versionsvergleich und Erkennung von Versions-Tags" t_update_versionsvergleich
+run_test "Neuestes Tag aus der Tag-Liste (inkl. Fremd-Tags, Fehlerfälle)" t_update_neuestes_tag
+run_test "--version und --check-update" t_update_pruefen
+run_test "--self-update installiert neue Version, --self-update-rollback stellt alte wieder her" t_self_update_und_rollback
+run_test "Defekte Downloads werden abgelehnt, nichts wird verändert" t_self_update_lehnt_defekte_downloads_ab
+run_test "Kein Update ohne Bestätigung, im Git-Ordner, bei laufendem Backup, ohne Quelle" t_self_update_schutzbedingungen
 
 echo
 echo "======================================"

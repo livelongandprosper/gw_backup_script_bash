@@ -14,3 +14,6 @@
 .*_sftp_upload_batchfile*
 *_sftp_upload_batchfile*
 .htaccess
+/.vorversion/
+.self_update_tmp.*
+*.defekt

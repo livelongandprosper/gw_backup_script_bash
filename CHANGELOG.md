@@ -7,6 +7,26 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [2.4.0] - 2026-12-03
+
+### Hinzugefügt
+- **Selbst-Aktualisierung aus dem GitHub-Repository (`backup_full_db_files_zip.sh`):**
+  - `--self-update [--yes]` (auch Hauptmenüpunkt `12`) aktualisiert `backup_full_db_files_zip.sh` und – sofern installiert – `update_wp.sh` auf die neueste **getaggte** Version (`vX.Y.Z`). Der Entwicklungsstand (`main`) wird nie installiert.
+  - Es gibt keine automatische Aktualisierung und keine Abfrage im Cronjob. Nur bei manuellem Aufruf im Terminal erscheint ein kurzer Hinweis, wenn eine neuere Version verfügbar ist (abschaltbar mit `BACKUP_NO_UPDATE_CHECK=1`).
+  - Vor dem Austausch wird jede Datei geprüft: Bash-Shebang, `bash -n`, Versionsnummer in der Datei (`SCRIPT_VERSION`) passt zum Tag, Probelauf `--help`. Schlägt eine Prüfung oder ein Download fehl, wird nichts verändert.
+  - Die Änderungen seit der installierten Version werden aus der `CHANGELOG.md` angezeigt; danach folgt eine Rückfrage. Ohne Terminal und ohne `--yes` wird abgebrochen.
+  - Die bisherige Version bleibt in `.vorversion/` erhalten; `--self-update-rollback` stellt sie wieder her. Der Austausch erfolgt atomar per `mv`. Projekt-Konfigurationen (`.env.*`, `.update.*`) werden nicht angefasst.
+  - Kein Self-Update in einem Git-Arbeitsverzeichnis (dort `git pull` verwenden) und nicht, solange ein Backup läuft.
+  - `--check-update` prüft nur (Exit-Code `0` = aktuell, `1` = neuere Version verfügbar, `2` = Abfrage fehlgeschlagen), `--version` zeigt die Versionsnummer.
+  - Benötigt nur `curl` oder `wget`, kein `git` und keine Zugangsdaten auf dem Server. Quelle per `BACKUP_UPDATE_REPO` überschreibbar.
+- `SCRIPT_VERSION` als maßgebliche Versionsangabe im Skript.
+- `test_backup_suite.sh`: 6 weitere Tests für die Selbst-Aktualisierung (jetzt 37), mit einem lokalen Ordner als Test-Quelle.
+
+### Behoben
+- **Testsuite unter macOS (Bash 3.2):** `t_php_code_intakt` und `t_ssh_hostkey_modus` schlugen fehl, weil die Suite das Skript unter `set -u` einband und Bash 3.2 dabei an einem leeren Array abbrach. Die Suite setzt vor dem Einbinden `set +u`; `refresh_env_files()` ist zusätzlich gegen leere Arrays abgesichert. Das Skript selbst war nicht betroffen.
+
+---
+
 ## [2.3.1] - 2026-12-03
 
 Fehlerbereinigung nach einer vollständigen Code-Durchsicht von `backup_full_db_files_zip.sh`.

@@ -46,6 +46,10 @@ Dieses Dokument beschreibt die verbindlichen Konventionen, technischen Standards
   - Nach jeder Änderung an eingebettetem PHP-Code `./test_backup_suite.sh` ausführen (prüft den Code, der tatsächlich bei PHP ankommt, und stellt echte Dumps wieder her).
 - **Projektdateien:** Ob eine `.env.*`-Datei ein Projekt ist, entscheidet ausschließlich `is_project_env_file()` (keine `.bak`-/`.tmp`-/Editor-Dateien).
 - **Datumsberechnung:** Alter, Kalenderwoche und Monat von Backup-Sätzen werden rein in Bash berechnet (`parse_timestamp_date_info()`). Keine Löschentscheidung darf von `date -d`/`date -j` abhängen; bei nicht lesbarem Datum wird behalten.
+- **Versionen & Veröffentlichung:**
+  - `SCRIPT_VERSION` in `backup_full_db_files_zip.sh` ist die maßgebliche Versionsnummer und muss dem Git-Tag entsprechen (`v` + `SCRIPT_VERSION`). Das Self-Update installiert nur Tags und lehnt Dateien ab, deren `SCRIPT_VERSION` nicht zum Tag passt.
+  - Ein Tag wird erst gesetzt, wenn beide Testsuiten grün sind. Veröffentlichte Tags werden nie verschoben oder neu gesetzt.
+  - Das Self-Update darf nie automatisch (Cronjob) laufen und nie den Stand von `main` installieren.
 - **Geheimnisse schützen:** Passwörter, API-Tokens oder Basic-Auth-Daten niemals als sichtbare CLI-Argumente übergeben (z. B. `curl -K -` über `stdin` nutzen).
 - **Webroot-Schutz:** Sensible Dateien und Ordner (`.env*`, `.update*`, `.gotenberg*`, `.git*`, `*.log`, `*.sh`, `*.json`, `*.lock`, `log/`, `status/`, `update-runs/`, `bin/`) werden per `.htaccess` vor Webzugriff geschützt.
 

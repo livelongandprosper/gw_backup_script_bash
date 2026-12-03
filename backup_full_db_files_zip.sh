@@ -26,9 +26,13 @@ fi
 
 before=$(date +%s)
 
+# Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
+# (Tag v2.4.0 <-> SCRIPT_VERSION='2.4.0'); das Self-Update prüft genau diese Zeile.
+SCRIPT_VERSION='2.4.0'
+
 ###
 # BackupScript zum Backup von Websites
-# Version: 2.3.1
+# Version: 2.4.0 (maßgeblich ist SCRIPT_VERSION weiter unten)
 #
 # - Dateien einer Website
 # - - optional können Dateien ausgeschlossen werden (SOURCE_FILES_DIR_IGNORE)
@@ -96,6 +100,10 @@ cli_json='false'
 cli_quiet='false'
 retention_dry_run='false'
 cli_source_only='false'
+self_update_mode='false'
+self_update_rollback_mode='false'
+check_update_mode='false'
+cli_assume_yes='false'
 
 for cli_arg in "$@"; do
     case "$cli_arg" in
@@ -142,6 +150,22 @@ for cli_arg in "$@"; do
         --source-only)
             cli_source_only='true'
             ;;
+        --self-update)
+            self_update_mode='true'
+            ;;
+        --self-update-rollback)
+            self_update_rollback_mode='true'
+            ;;
+        --check-update)
+            check_update_mode='true'
+            ;;
+        --yes|-y)
+            cli_assume_yes='true'
+            ;;
+        --version|-V)
+            echo "backup_full_db_files_zip.sh $SCRIPT_VERSION"
+            exit 0
+            ;;
         --help|-h)
             echo "Verwendung: $0 [OPTIONEN]"
             echo
@@ -157,6 +181,11 @@ for cli_arg in "$@"; do
             echo "  --json                  Gibt am Ende den Laufstatus als JSON auf stdout aus."
             echo "                          Fortschritts- und Logausgaben werden nach stderr umgeleitet."
             echo "  --quiet, -q             Unterdrückt normale Informationsausgaben (nur Fehler/Zusammenfassung)."
+            echo "  --check-update          Prüft, ob eine neuere getaggte Version verfügbar ist (ändert nichts)."
+            echo "  --self-update [--yes]   Aktualisiert die Skripte auf die neueste getaggte Version aus dem"
+            echo "                          GitHub-Repository (mit Prüfung und Rückfrage; --yes überspringt die Rückfrage)."
+            echo "  --self-update-rollback  Stellt die vor der letzten Aktualisierung gesicherte Version wieder her."
+            echo "  --version, -V           Zeigt die Versionsnummer an."
             echo "  --help, -h              Zeigt diesen Hilfetext an."
             echo
             echo "Exit-Codes:"
@@ -3277,7 +3306,7 @@ function refresh_env_files() {
     shopt -u nullglob
 
     env_files=()
-    for candidate_env_file in "${discovered_env_files[@]}"; do
+    for candidate_env_file in ${discovered_env_files[@]+"${discovered_env_files[@]}"}; do
         # Nur echte Projektdateien: keine .env.example, keine Sicherungskopien (.bak) oder temporären Dateien
         if [ -f "$candidate_env_file" ] && is_project_env_file "$candidate_env_file"; then
             env_files+=("$candidate_env_file")
@@ -4245,6 +4274,7 @@ function run_main_menu() {
         echo "  9) Aufbewahrung prüfen / einstellen (Staffel/GVS)"
         echo " 10) SSH-Key generieren / anzeigen / per SFTP hinterlegen"
         echo " 11) SFTP- & rsync-Verbindung testen"
+        echo " 12) Skript aktualisieren (Self-Update, installiert: $SCRIPT_VERSION)"
         echo "  0) Beenden"
         echo "======================================"
         read -rp "Auswahl: " menu_choice
@@ -4360,6 +4390,14 @@ function run_main_menu() {
                     else
                         echo "Ungültige Auswahl." >&2
                     fi
+                fi
+                ;;
+            12)
+                SELF_UPDATE_PERFORMED="false"
+                run_self_update "false" || true
+                if [ "$SELF_UPDATE_PERFORMED" = "true" ]; then
+                    echo "Bitte das Skript neu starten, damit die neue Version verwendet wird."
+                    exit 0
                 fi
                 ;;
             0)
@@ -4997,7 +5035,7 @@ function build_self_exclude_patterns() {
             [ -z "$other_basis" ] && other_basis="$(project_name_from_env_file "$env_f")"
             SELF_EXCLUDE_PATTERNS+=("${anchor}/${other_basis}/${other_basis}_*")
         done
-        SELF_EXCLUDE_PATTERNS+=("${anchor}/log/*" "${anchor}/status/*" "${anchor}/update-runs/*" "${anchor}/.ssh/*")
+        SELF_EXCLUDE_PATTERNS+=("${anchor}/log/*" "${anchor}/status/*" "${anchor}/update-runs/*" "${anchor}/.ssh/*" "${anchor}/.vorversion/*")
     done
 }
 
@@ -5670,9 +5708,427 @@ EOF
     release_project_lock "$projekt_basis_dateiname"
     return "$project_exitcode"
 }
+################################
+################################
+################################
+## Selbst-Aktualisierung (Self-Update) aus dem öffentlichen GitHub-Repository
+#
+# Grundsätze:
+#   - Es werden ausschließlich getaggte Versionen (vX.Y.Z) installiert, niemals der aktuelle Entwicklungsstand.
+#   - Eine Aktualisierung passiert nie automatisch, sondern nur auf ausdrücklichen Aufruf (--self-update / Hauptmenü).
+#   - Jede heruntergeladene Datei wird vor dem Austausch geprüft (Shebang, bash -n, Versionsnummer passt zum Tag).
+#   - Die bisherige Version bleibt im Ordner .vorversion/ erhalten (--self-update-rollback).
+#   - Der Austausch erfolgt atomar per mv im selben Verzeichnis.
+
+# Quelle der Aktualisierung (per Umgebungsvariable überschreibbar, z. B. für einen Fork oder für Tests)
+SELF_UPDATE_REPO="${BACKUP_UPDATE_REPO:-livelongandprosper/gw_backup_script_bash}"
+SELF_UPDATE_API_URL="${BACKUP_UPDATE_API_URL:-https://api.github.com/repos/$SELF_UPDATE_REPO/tags?per_page=100}"
+SELF_UPDATE_RAW_BASE="${BACKUP_UPDATE_RAW_BASE:-https://raw.githubusercontent.com/$SELF_UPDATE_REPO}"
+# Dateien, die gemeinsam aktualisiert werden (die erste ist dieses Skript selbst)
+SELF_UPDATE_FILES=("backup_full_db_files_zip.sh" "update_wp.sh")
+SELF_UPDATE_BACKUP_DIRNAME=".vorversion"
+
+# Lädt eine URL in eine Datei (curl bevorzugt, wget als Ersatz). Parameter: url zieldatei [timeout_s]
+function http_fetch_to_file() {
+    local url="$1"
+    local out_file="$2"
+    local timeout_s="${3:-30}"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout "$timeout_s" --max-time "$timeout_s" -o "$out_file" "$url" 2>/dev/null
+        return $?
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$out_file" --timeout="$timeout_s" --tries=1 "$url" 2>/dev/null
+        return $?
+    fi
+    return 127
+}
+
+# Prüft, ob eine Zeichenkette eine Versionsangabe X.Y.Z ist (ein führendes "v" ist erlaubt)
+function is_release_version() {
+    [[ "$1" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+# Vergleicht zwei Versionen X.Y.Z. Rückgabewert 0, wenn $1 neuer ist als $2
+function version_is_newer() {
+    local a="${1#v}"
+    local b="${2#v}"
+    local a1 a2 a3 b1 b2 b3
+    IFS='.' read -r a1 a2 a3 <<< "$a"
+    IFS='.' read -r b1 b2 b3 <<< "$b"
+    a1=$((10#${a1:-0})); a2=$((10#${a2:-0})); a3=$((10#${a3:-0}))
+    b1=$((10#${b1:-0})); b2=$((10#${b2:-0})); b3=$((10#${b3:-0}))
+    if [ "$a1" -ne "$b1" ]; then [ "$a1" -gt "$b1" ]; return $?; fi
+    if [ "$a2" -ne "$b2" ]; then [ "$a2" -gt "$b2" ]; return $?; fi
+    [ "$a3" -gt "$b3" ]
+}
+
+# Ermittelt das neueste Versions-Tag des Repositories.
+# Rückgabe via globale Variable SELF_UPDATE_LATEST_TAG (z. B. "v2.4.0"); Rückgabewert:
+#   0 = Tag gefunden, 1 = Abruf fehlgeschlagen, 2 = keine Versions-Tags vorhanden
+function fetch_latest_release_tag() {
+    local timeout_s="${1:-15}"
+    SELF_UPDATE_LATEST_TAG=""
+
+    local tags_file
+    tags_file="$(mktemp 2>/dev/null || mktemp -t 'selfupd')" || return 1
+    register_temp_file "$tags_file"
+    if ! http_fetch_to_file "$SELF_UPDATE_API_URL" "$tags_file" "$timeout_s" || [ ! -s "$tags_file" ]; then
+        rm -f "$tags_file"
+        return 1
+    fi
+
+    local best=""
+    local tag_name
+    while IFS= read -r tag_name; do
+        is_release_version "$tag_name" || continue
+        if [ -z "$best" ] || version_is_newer "$tag_name" "$best"; then
+            best="$tag_name"
+        fi
+    done <<< "$(tr ',{}' '\n\n\n' < "$tags_file" | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+    rm -f "$tags_file"
+
+    [ -n "$best" ] || return 2
+    SELF_UPDATE_LATEST_TAG="$best"
+    return 0
+}
+
+# Liest die Versionsnummer (SCRIPT_VERSION='X.Y.Z') aus einer Skriptdatei
+function read_script_version_from_file() {
+    sed -n "s/^SCRIPT_VERSION='\([0-9][0-9.]*\)'.*/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+# Kurzer, stiller Hinweis auf eine neuere Version (nur bei manuellem Aufruf im Terminal).
+# Netzwerkfehler werden ignoriert; es wird nichts verändert.
+function show_update_hint_if_available() {
+    [ "${BACKUP_NO_UPDATE_CHECK:-}" = "1" ] && return 0
+    [ -d "$basename/.git" ] && return 0
+    fetch_latest_release_tag 4 || return 0
+    if version_is_newer "$SELF_UPDATE_LATEST_TAG" "$SCRIPT_VERSION"; then
+        echo
+        printf "%bHinweis: Version %s ist verfügbar (installiert: %s).%b\n" "${CLR_YELLOW}${CLR_BOLD}" "${SELF_UPDATE_LATEST_TAG#v}" "$SCRIPT_VERSION" "${CLR_RESET}"
+        echo "         Aktualisieren über Hauptmenüpunkt 12 oder: $0 --self-update"
+    fi
+    return 0
+}
+
+# Gibt aus einer CHANGELOG.md die Abschnitte aller Versionen aus, die neuer als $2 sind (höchstens $3 Zeilen)
+function print_changelog_excerpt() {
+    local changelog_file="$1"
+    local current_version="$2"
+    local max_lines="${3:-40}"
+    [ -s "$changelog_file" ] || return 0
+
+    local printing=0
+    local printed=0
+    local line
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^##[[:space:]]+\[([0-9]+\.[0-9]+\.[0-9]+)\] ]]; then
+            if version_is_newer "${BASH_REMATCH[1]}" "$current_version"; then
+                printing=1
+            else
+                break
+            fi
+        fi
+        if [ "$printing" -eq 1 ]; then
+            if [ "$printed" -ge "$max_lines" ]; then
+                echo "  [...] (vollständig in CHANGELOG.md)"
+                break
+            fi
+            # Sehr lange Zeilen für die Terminalausgabe kürzen
+            if [ "${#line}" -gt 160 ]; then
+                echo "  ${line:0:157}..."
+            else
+                echo "  $line"
+            fi
+            printed=$((printed + 1))
+        fi
+    done < "$changelog_file"
+}
+
+# Prüft, ob gerade ein Backup-Lauf in diesem Skriptordner aktiv ist (Sperre eines lebenden Prozesses)
+function any_backup_lock_active() {
+    local lock_dir
+    for lock_dir in "$basename"/.*.backup.lock; do
+        [ -d "$lock_dir" ] || continue
+        local lock_pid=""
+        lock_pid="$(cat "$lock_dir/pid.lock" 2>/dev/null || true)"
+        if [[ "$lock_pid" =~ ^[0-9]+$ ]] && [ "$lock_pid" != "$$" ] && kill -0 "$lock_pid" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Prüft eine heruntergeladene Skriptdatei. Parameter: datei dateiname erwartete_version (leer = nicht prüfen)
+function validate_downloaded_script() {
+    local file="$1"
+    local name="$2"
+    local expected_version="${3:-}"
+
+    if [ ! -s "$file" ]; then
+        echo "  [FEHLER] $name: Download ist leer." >&2
+        return 1
+    fi
+    local first_line=""
+    IFS= read -r first_line < "$file" || true
+    if [[ "$first_line" != '#!/bin/bash'* ]] && [[ "$first_line" != '#!/usr/bin/env bash'* ]]; then
+        echo "  [FEHLER] $name: Datei ist kein Bash-Skript (unerwarteter Inhalt, z. B. eine Fehlerseite)." >&2
+        return 1
+    fi
+    if ! bash -n "$file" 2>/dev/null; then
+        echo "  [FEHLER] $name: Syntaxprüfung (bash -n) fehlgeschlagen." >&2
+        return 1
+    fi
+    if [ -n "$expected_version" ]; then
+        local found_version=""
+        found_version="$(read_script_version_from_file "$file")"
+        if [ "$found_version" != "$expected_version" ]; then
+            echo "  [FEHLER] $name: Versionsnummer in der Datei ('${found_version:-keine}') passt nicht zum Tag ('$expected_version')." >&2
+            return 1
+        fi
+        if ! bash "$file" --help >/dev/null 2>&1; then
+            echo "  [FEHLER] $name: Probelauf (--help) der neuen Version fehlgeschlagen." >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Aktualisiert die Skripte auf die neueste getaggte Version.
+# Parameter: $1 = "true", wenn die Rückfrage übersprungen werden soll (--yes)
+# Rückgabewert: 0 = aktualisiert oder bereits aktuell, 1 = vom Benutzer abgebrochen, 2 = Fehler (nichts verändert)
+function run_self_update() {
+    local assume_yes="${1:-false}"
+
+    echo "======================================"
+    echo "Selbst-Aktualisierung (Self-Update)"
+    echo "======================================"
+    echo "Installierte Version: $SCRIPT_VERSION"
+    echo "Quelle:               $SELF_UPDATE_REPO (nur getaggte Versionen)"
+
+    if [ -d "$basename/.git" ]; then
+        echo "Dieser Ordner ist ein Git-Arbeitsverzeichnis ($basename/.git). Hier wird nicht per Self-Update" >&2
+        echo "aktualisiert, damit keine lokalen Änderungen überschrieben werden. Bitte 'git pull' verwenden." >&2
+        return 2
+    fi
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        echo "FEHLER: Weder 'curl' noch 'wget' ist verfügbar - Self-Update nicht möglich." >&2
+        return 2
+    fi
+    if [ ! -w "$basename" ] || [ ! -w "$basename/${SELF_UPDATE_FILES[0]}" ]; then
+        echo "FEHLER: Skriptordner oder Skriptdatei ist nicht beschreibbar ($basename)." >&2
+        return 2
+    fi
+    if any_backup_lock_active; then
+        echo "FEHLER: In diesem Ordner läuft gerade ein Backup. Bitte nach dessen Ende erneut versuchen." >&2
+        return 2
+    fi
+
+    local tag_rc=0
+    fetch_latest_release_tag 20 || tag_rc=$?
+    if [ "$tag_rc" -eq 1 ]; then
+        echo "FEHLER: Versionsliste konnte nicht abgerufen werden ($SELF_UPDATE_API_URL)." >&2
+        return 2
+    elif [ "$tag_rc" -ne 0 ]; then
+        echo "FEHLER: Im Repository wurden keine Versions-Tags (vX.Y.Z) gefunden." >&2
+        return 2
+    fi
+
+    local new_tag="$SELF_UPDATE_LATEST_TAG"
+    local new_version="${new_tag#v}"
+    echo "Neueste Version:      $new_version"
+    echo
+
+    if ! version_is_newer "$new_version" "$SCRIPT_VERSION"; then
+        echo "Das Skript ist aktuell - keine Aktualisierung nötig."
+        return 0
+    fi
+
+    # Download in einen temporären Ordner im Skriptverzeichnis (gleiches Dateisystem -> atomarer Austausch per mv)
+    local tmp_dir="$basename/.self_update_tmp.$$"
+    rm -rf "$tmp_dir" 2>/dev/null
+    if ! mkdir "$tmp_dir" 2>/dev/null; then
+        echo "FEHLER: Temporärer Ordner '$tmp_dir' konnte nicht angelegt werden." >&2
+        return 2
+    fi
+    chmod 700 "$tmp_dir" 2>/dev/null || true
+
+    local update_names=()
+    local f_name
+    local f_index=0
+    for f_name in "${SELF_UPDATE_FILES[@]}"; do
+        # Begleitskripte nur aktualisieren, wenn sie hier installiert sind; dieses Skript selbst immer
+        if [ "$f_index" -gt 0 ] && [ ! -f "$basename/$f_name" ]; then
+            f_index=$((f_index + 1))
+            continue
+        fi
+        echo "Lade $f_name ($new_tag) ..."
+        if ! http_fetch_to_file "$SELF_UPDATE_RAW_BASE/$new_tag/$f_name" "$tmp_dir/$f_name" 60; then
+            echo "FEHLER: Download von '$f_name' fehlgeschlagen. Es wurde nichts verändert." >&2
+            rm -rf "$tmp_dir"
+            return 2
+        fi
+        local expect_ver=""
+        [ "$f_index" -eq 0 ] && expect_ver="$new_version"
+        if ! validate_downloaded_script "$tmp_dir/$f_name" "$f_name" "$expect_ver"; then
+            echo "FEHLER: Prüfung der neuen Version fehlgeschlagen. Es wurde nichts verändert." >&2
+            rm -rf "$tmp_dir"
+            return 2
+        fi
+        update_names+=("$f_name")
+        f_index=$((f_index + 1))
+    done
+
+    # Änderungsübersicht anzeigen (best effort)
+    if http_fetch_to_file "$SELF_UPDATE_RAW_BASE/$new_tag/CHANGELOG.md" "$tmp_dir/CHANGELOG.md" 30 && [ -s "$tmp_dir/CHANGELOG.md" ]; then
+        echo
+        echo "Änderungen seit Version $SCRIPT_VERSION:"
+        echo "--------------------------------------------------"
+        print_changelog_excerpt "$tmp_dir/CHANGELOG.md" "$SCRIPT_VERSION" 40
+        echo "--------------------------------------------------"
+    fi
+
+    echo
+    echo "Folgende Dateien werden ersetzt: ${update_names[*]}"
+    echo "Die bisherige Version wird in '$basename/$SELF_UPDATE_BACKUP_DIRNAME/' aufbewahrt"
+    echo "(zurück mit: $0 --self-update-rollback). Projekt-Konfigurationen (.env.*) bleiben unberührt."
+    if [ "$assume_yes" != "true" ]; then
+        if [ ! -t 0 ]; then
+            echo "Abbruch: Keine Rückfrage möglich (kein Terminal). Für unbeaufsichtigte Aktualisierung --yes angeben." >&2
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+        local update_confirm=""
+        read -rp "Jetzt von $SCRIPT_VERSION auf $new_version aktualisieren? (j/N): " update_confirm
+        if [[ ! "$update_confirm" =~ ^[jJyY]$ ]]; then
+            echo "Abgebrochen - es wurde nichts verändert."
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+    fi
+
+    # Bisherige Version sichern
+    local keep_dir="$basename/$SELF_UPDATE_BACKUP_DIRNAME"
+    ensure_webroot_protection "$keep_dir" "deny_all"
+    for f_name in "${update_names[@]}"; do
+        if [ -f "$basename/$f_name" ]; then
+            if ! cp -p "$basename/$f_name" "$keep_dir/$f_name"; then
+                echo "FEHLER: Bisherige Version von '$f_name' konnte nicht gesichert werden. Es wurde nichts verändert." >&2
+                rm -rf "$tmp_dir"
+                return 2
+            fi
+        fi
+    done
+    printf '%s\n' "$SCRIPT_VERSION" > "$keep_dir/VERSION"
+
+    # Austausch (dieses Skript zuletzt, damit bei einem Fehler davor die alte Version aktiv bleibt)
+    local idx
+    for ((idx=${#update_names[@]}-1; idx>=0; idx--)); do
+        f_name="${update_names[$idx]}"
+        chmod 700 "$tmp_dir/$f_name" 2>/dev/null || true
+        if ! mv -f "$tmp_dir/$f_name" "$basename/$f_name"; then
+            echo "FEHLER: '$f_name' konnte nicht ersetzt werden. Wiederherstellen mit: $0 --self-update-rollback" >&2
+            rm -rf "$tmp_dir"
+            return 2
+        fi
+    done
+    if [ -s "$tmp_dir/CHANGELOG.md" ] && [ -f "$basename/CHANGELOG.md" ]; then
+        mv -f "$tmp_dir/CHANGELOG.md" "$basename/CHANGELOG.md" 2>/dev/null || true
+    fi
+    rm -rf "$tmp_dir"
+
+    echo
+    echo "Aktualisierung auf Version $new_version abgeschlossen."
+    SELF_UPDATE_PERFORMED="true"
+    return 0
+}
+
+# Stellt die vor der letzten Aktualisierung gesicherte Version wieder her
+# Rückgabewert: 0 = wiederhergestellt, 2 = Fehler
+function run_self_update_rollback() {
+    local keep_dir="$basename/$SELF_UPDATE_BACKUP_DIRNAME"
+    echo "======================================"
+    echo "Self-Update zurücknehmen (Rollback)"
+    echo "======================================"
+    if [ ! -f "$keep_dir/${SELF_UPDATE_FILES[0]}" ]; then
+        echo "FEHLER: Keine gesicherte Vorversion gefunden ($keep_dir)." >&2
+        return 2
+    fi
+    if any_backup_lock_active; then
+        echo "FEHLER: In diesem Ordner läuft gerade ein Backup. Bitte nach dessen Ende erneut versuchen." >&2
+        return 2
+    fi
+    local old_version=""
+    old_version="$(cat "$keep_dir/VERSION" 2>/dev/null || true)"
+    echo "Installierte Version: $SCRIPT_VERSION"
+    echo "Gesicherte Version:   ${old_version:-unbekannt}"
+
+    local f_name
+    for f_name in "${SELF_UPDATE_FILES[@]}"; do
+        [ -f "$keep_dir/$f_name" ] || continue
+        if ! bash -n "$keep_dir/$f_name" 2>/dev/null; then
+            echo "FEHLER: Gesicherte Datei '$f_name' ist defekt - Rollback abgebrochen, nichts verändert." >&2
+            return 2
+        fi
+    done
+
+    local idx
+    for ((idx=${#SELF_UPDATE_FILES[@]}-1; idx>=0; idx--)); do
+        f_name="${SELF_UPDATE_FILES[$idx]}"
+        [ -f "$keep_dir/$f_name" ] || continue
+        local tmp_copy="$basename/.${f_name}.rollback.$$"
+        if ! cp -p "$keep_dir/$f_name" "$tmp_copy" || ! mv -f "$tmp_copy" "$basename/$f_name"; then
+            rm -f "$tmp_copy" 2>/dev/null
+            echo "FEHLER: '$f_name' konnte nicht wiederhergestellt werden." >&2
+            return 2
+        fi
+        chmod 700 "$basename/$f_name" 2>/dev/null || true
+    done
+    echo "Vorversion ${old_version:+$old_version }wiederhergestellt."
+    SELF_UPDATE_PERFORMED="true"
+    return 0
+}
+
 # Wenn das Skript nur zur Einbindung von Funktionen (z.B. in Testsuites) gesourct wird, hier stoppen
 if [ "$cli_source_only" == "true" ]; then
     return 0 2>/dev/null || exit 0
+fi
+
+# Self-Update / Rollback / Versionsprüfung (--self-update, --self-update-rollback, --check-update)
+if [ "$self_update_mode" == "true" ] || [ "$self_update_rollback_mode" == "true" ] || [ "$check_update_mode" == "true" ]; then
+    trap cleanup_on_exit EXIT
+    SELF_UPDATE_PERFORMED="false"
+    if [ "$self_update_rollback_mode" == "true" ]; then
+        run_self_update_rollback
+        exit $?
+    elif [ "$self_update_mode" == "true" ]; then
+        run_self_update "$cli_assume_yes"
+        exit $?
+    else
+        echo "Installierte Version: $SCRIPT_VERSION"
+        check_rc=0
+        fetch_latest_release_tag 20 || check_rc=$?
+        if [ "$check_rc" -eq 1 ]; then
+            echo "Versionsliste konnte nicht abgerufen werden ($SELF_UPDATE_API_URL)." >&2
+            exit 2
+        elif [ "$check_rc" -ne 0 ]; then
+            echo "Im Repository $SELF_UPDATE_REPO wurden keine Versions-Tags (vX.Y.Z) gefunden." >&2
+            exit 2
+        fi
+        echo "Neueste Version:      ${SELF_UPDATE_LATEST_TAG#v}"
+        if version_is_newer "$SELF_UPDATE_LATEST_TAG" "$SCRIPT_VERSION"; then
+            echo "Eine neuere Version ist verfügbar. Aktualisieren mit: $0 --self-update"
+            exit 1
+        fi
+        echo "Das Skript ist aktuell."
+        exit 0
+    fi
+fi
+
+# Bei manuellem Aufruf im Terminal kurz auf eine neuere Version hinweisen (kein Cron, kein --json/--quiet).
+# Es wird nur hingewiesen, nie selbstständig aktualisiert.
+if [ -t 0 ] && [ -t 1 ] && [ "$cli_json" != "true" ] && [ "$cli_quiet" != "true" ]; then
+    show_update_hint_if_available
 fi
 
 # Direkter Aufruf via --retention-dry-run CLI-Parameter

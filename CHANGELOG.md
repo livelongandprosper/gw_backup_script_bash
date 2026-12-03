@@ -101,6 +101,9 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
   - `find_wp_config_in_path()` und die Auto-Scans folgen nun Symlinks (`find -L`), durchsuchen bis zur 3. Unterebene (`-maxdepth 4`), prüfen zusätzlich `httpdocs/` und `www/`, schließen `wp-content/` sowie `backup*/` aus und bevorzugen den kürzesten Pfad; `run_pre_backup_checks()` nutzt nun ebenfalls `find_wp_config_in_path()`.
   - `parse_wp_config_file()` und `extract_wp_constant_sed()` prüfen Leserechte (`-r`), entfernen CRLF (`\r`), unterstützen Leerzeichen vor `define (...)`, Single-/Double-Quotes mit Sonderzeichen sowie einfache String-Variablen, ignorieren Funktionsaufrufe wie `getenv()` statt Funktionsnamen einzulesen (mit optionaler Env-Auflösung), nutzen sicheres `rawurlencode`-Encoding statt roher Tabs und verwenden ausschließlich POSIX-kompatibles `sed` ohne `-E`.
   - `$table_prefix` wird nun auch im `sed`-Fallback von `backup_full_db_files_zip.sh` ausgelesen; bei Multi-DB-Projekten wird die WordPress-Tabellenprüfung in `verify_backup()` nur noch auf die zugehörige WordPress-Datenbank angewendet.
+- **Strato- / SunOS-Kompatibilität ohne `/dev/fd` und GNU-`find`-Erweiterungen (`backup_full_db_files_zip.sh`, `update_wp.sh`):**
+  - Alle Process-Substitution-Schleifen (`< <(...)`, die auf Strato/SunOS zu `/dev/fd/63: No such file or directory` führten) wurden in beiden Skripten durch Here-Strings (`<<<`) ersetzt.
+  - Die neue reine Bash-Suchfunktion `scan_wp_configs_portable()` ersetzt `find -L ... -maxdepth ... -print0` bei der WordPress-Ordnersuche und im Auto-Scan, sodass `wp-config.php` auch auf Systemen ohne GNU/BSD-`find`-Optionen (z. B. Strato/SunOS) zuverlässig gefunden wird; zudem besitzen die Upload- und Hidden-PHP-Prüfungen in `run_pre_backup_checks()` nun Fallbacks für `find` ohne `-maxdepth`.
 
 ---
 

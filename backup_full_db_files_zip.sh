@@ -1937,6 +1937,34 @@ function parse_wp_config_file() {
     WP_PARSED_SCRIPT_DEBUG="$(extract_wp_constant_sed "$wp_config_file" SCRIPT_DEBUG)"
 }
 
+# Sucht portabel (ohne /dev/fd und ohne GNU/BSD-find-Erweiterungen wie -maxdepth/-print0)
+# nach wp-config.php Dateien bis zur angegebenen Tiefe (Standard: 3 Unterordner-Ebenen).
+function scan_wp_configs_portable() {
+    local root_dir="$1"
+    local max_depth="${2:-3}"
+    local cur_depth="${3:-0}"
+    [ "$root_dir" != "/" ] && root_dir="${root_dir%/}"
+    [ -d "$root_dir" ] || return 0
+
+    if [ -f "$root_dir/wp-config.php" ]; then
+        printf '%s\n' "$root_dir/wp-config.php"
+    fi
+
+    if [ "$cur_depth" -ge "$max_depth" ]; then
+        return 0
+    fi
+
+    local entry name
+    for entry in "$root_dir"/*; do
+        [ -d "$entry" ] || continue
+        name="${entry##*/}"
+        case "$name" in
+            node_modules|vendor|log|backup*|wp-content) continue ;;
+        esac
+        scan_wp_configs_portable "$entry" "$max_depth" $((cur_depth + 1))
+    done
+}
+
 # Sucht in einem Ordner, dessen Unterordnern (bis 3. Ebene, inkl. Symlinks) oder übergeordnetem Ordner nach wp-config.php
 function find_wp_config_in_path() {
     local base_dir="$1"
@@ -1962,7 +1990,7 @@ function find_wp_config_in_path() {
 
     # Auch in weiteren Unterordnern bis zur dritten Ebene suchen (inkl. Symlinks, kürzesten Pfad bevorzugen)
     local found_nested=""
-    found_nested=$(find -L "$base_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" ! -path "*/backup*/*" ! -path "*/wp-content/*" 2>/dev/null | awk -F'/' '{print NF "\t" $0}' | sort -n | head -n 1 | cut -f2-)
+    found_nested=$(scan_wp_configs_portable "$base_dir" 3 | awk -F'/' '{print NF "\t" $0}' | sort -n | head -n 1 | cut -f2-)
     if [ -n "$found_nested" ] && [ -f "$found_nested" ]; then
         echo "$found_nested"
         return 0
@@ -2191,9 +2219,13 @@ function scan_and_setup_wordpress_sites() {
 
     echo "Durchsuche '$resolved_scan_dir' nach WordPress-Installationen (wp-config.php) ..."
     local found_configs=()
-    while IFS= read -r -d '' cfg; do
-        found_configs+=("$cfg")
-    done < <(find -L "$resolved_scan_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" ! -path "*/backup*/*" ! -path "*/wp-content/*" -print0 2>/dev/null)
+    local scan_output=""
+    scan_output="$(scan_wp_configs_portable "$resolved_scan_dir" 3)"
+    if [ -n "$scan_output" ]; then
+        while IFS= read -r cfg; do
+            [ -n "$cfg" ] && found_configs+=("$cfg")
+        done <<< "$scan_output"
+    fi
 
     if [ "${#found_configs[@]}" -eq 0 ]; then
         echo "Keine WordPress-Installationen in '$resolved_scan_dir' gefunden."
@@ -3239,9 +3271,17 @@ function run_pre_backup_checks() {
         local uploads_dir="$wp_root_dir/wp-content/uploads"
         if [ -d "$uploads_dir" ]; then
             local raw_susp_php_files=()
-            while IFS= read -r f; do
-                [ -n "$f" ] && raw_susp_php_files+=("$f")
-            done < <(find "$uploads_dir" -maxdepth 5 -type f \( -name "*.php" -o -name "*.phtml" -o -name "*.php5" -o -name "*.php7" -o -name "*.phps" -o -name "*.suspected" \) 2>/dev/null | head -n 30)
+            local uploads_find_out=""
+            uploads_find_out=$(find "$uploads_dir" -maxdepth 5 -type f \( -name "*.php" -o -name "*.phtml" -o -name "*.php5" -o -name "*.php7" -o -name "*.phps" -o -name "*.suspected" \) 2>/dev/null | head -n 30)
+            if [ -z "$uploads_find_out" ]; then
+                # Fallback für Systeme ohne -maxdepth (z.B. SunOS/Solaris)
+                uploads_find_out=$(find "$uploads_dir" -type f \( -name "*.php" -o -name "*.phtml" -o -name "*.php5" -o -name "*.php7" -o -name "*.phps" -o -name "*.suspected" \) 2>/dev/null | head -n 30)
+            fi
+            if [ -n "$uploads_find_out" ]; then
+                while IFS= read -r f; do
+                    [ -n "$f" ] && raw_susp_php_files+=("$f")
+                done <<< "$uploads_find_out"
+            fi
 
             local susp_php_files=()
             local ignored_placeholder_count=0
@@ -3309,9 +3349,19 @@ function run_pre_backup_checks() {
 
         # 3. Versteckte PHP-Dateien im Webroot
         local hidden_php_files=()
-        while IFS= read -r hf; do
-            [ -n "$hf" ] && hidden_php_files+=("'$hf'")
-        done < <(find "$wp_root_dir" -maxdepth 2 -type f -name ".*.php" 2>/dev/null | head -n 5)
+        local hidden_find_out=""
+        hidden_find_out=$(find "$wp_root_dir" -maxdepth 2 -type f -name ".*.php" 2>/dev/null | head -n 5)
+        if [ -n "$hidden_find_out" ]; then
+            while IFS= read -r hf; do
+                [ -n "$hf" ] && hidden_php_files+=("'$hf'")
+            done <<< "$hidden_find_out"
+        else
+            for hf in "$wp_root_dir"/.*.php "$wp_root_dir"/*/.*.php; do
+                [ -f "$hf" ] || continue
+                hidden_php_files+=("'$hf'")
+                [ "${#hidden_php_files[@]}" -ge 5 ] && break
+            done
+        fi
         if [ "${#hidden_php_files[@]}" -gt 0 ]; then
             log_check_item "WARN" "Versteckte PHP-Dateien im Webroot gefunden: ${hidden_php_files[*]}" "$log_target" "Versteckte Skripte sollten auf Legitimität geprüft werden."
             check_warn_count=$((check_warn_count + 1))

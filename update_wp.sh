@@ -523,6 +523,34 @@ function parse_wp_config_file() {
     return 0
 }
 
+# Sucht portabel (ohne /dev/fd und ohne GNU/BSD-find-Erweiterungen wie -maxdepth/-print0)
+# nach wp-config.php Dateien bis zur angegebenen Tiefe (Standard: 3 Unterordner-Ebenen).
+function scan_wp_configs_portable() {
+    local root_dir="$1"
+    local max_depth="${2:-3}"
+    local cur_depth="${3:-0}"
+    [ "$root_dir" != "/" ] && root_dir="${root_dir%/}"
+    [ -d "$root_dir" ] || return 0
+
+    if [ -f "$root_dir/wp-config.php" ]; then
+        printf '%s\n' "$root_dir/wp-config.php"
+    fi
+
+    if [ "$cur_depth" -ge "$max_depth" ]; then
+        return 0
+    fi
+
+    local entry name
+    for entry in "$root_dir"/*; do
+        [ -d "$entry" ] || continue
+        name="${entry##*/}"
+        case "$name" in
+            node_modules|vendor|log|backup*|wp-content) continue ;;
+        esac
+        scan_wp_configs_portable "$entry" "$max_depth" $((cur_depth + 1))
+    done
+}
+
 # Sucht in einem Ordner, dessen Unterordnern (bis 3. Ebene, inkl. Symlinks) oder übergeordnetem Ordner nach wp-config.php
 function find_wp_config_in_path() {
     local base_dir="$1"
@@ -548,7 +576,7 @@ function find_wp_config_in_path() {
 
     # Auch in weiteren Unterordnern bis zur dritten Ebene suchen (inkl. Symlinks, kürzesten Pfad bevorzugen)
     local found_nested=""
-    found_nested=$(find -L "$base_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" ! -path "*/backup*/*" ! -path "*/wp-content/*" 2>/dev/null | awk -F'/' '{print NF "\t" $0}' | sort -n | head -n 1 | cut -f2-)
+    found_nested=$(scan_wp_configs_portable "$base_dir" 3 | awk -F'/' '{print NF "\t" $0}' | sort -n | head -n 1 | cut -f2-)
     if [ -n "$found_nested" ] && [ -f "$found_nested" ]; then
         echo "$found_nested"
         return 0
@@ -1063,9 +1091,13 @@ function run_setup_wizard() {
             if [ -d "$resolved_scan_dir" ]; then
                 echo "Durchsuche '$resolved_scan_dir' nach WordPress-Installationen (wp-config.php) ..."
                 local found_configs=()
-                while IFS= read -r -d '' cfg; do
-                    found_configs+=("$cfg")
-                done < <(find -L "$resolved_scan_dir" -maxdepth 4 -name "wp-config.php" ! -path "*/node_modules/*" ! -path "*/vendor/*" ! -path "*/.*/*" ! -path "*/log/*" ! -path "*/backup*/*" ! -path "*/wp-content/*" -print0 2>/dev/null)
+                local scan_output=""
+                scan_output="$(scan_wp_configs_portable "$resolved_scan_dir" 3)"
+                if [ -n "$scan_output" ]; then
+                    while IFS= read -r cfg; do
+                        [ -n "$cfg" ] && found_configs+=("$cfg")
+                    done <<< "$scan_output"
+                fi
 
                 for cfg in "${found_configs[@]}"; do
                     local cur_site_dir cur_proj_name
@@ -1475,10 +1507,14 @@ function detect_check_paths_from_sitemap() {
     local robots_body
     robots_body=$(fetch_url_body "$base/robots.txt" 2>/dev/null || true)
     if [ -n "$robots_body" ]; then
-        while IFS= read -r sm_url; do
-            sm_url=$(echo "$sm_url" | tr -d '\r' | xargs 2>/dev/null || true)
-            [ -n "$sm_url" ] && candidate_sitemaps+=("$sm_url")
-        done < <(echo "$robots_body" | sed -n 's/^[Ss][Ii][Tt][Ee][Mm][Aa][Pp]:[[:space:]]*\([^[:space:]]*\).*/\1/p' 2>/dev/null)
+        local robots_sitemaps=""
+        robots_sitemaps=$(echo "$robots_body" | sed -n 's/^[Ss][Ii][Tt][Ee][Mm][Aa][Pp]:[[:space:]]*\([^[:space:]]*\).*/\1/p' 2>/dev/null)
+        if [ -n "$robots_sitemaps" ]; then
+            while IFS= read -r sm_url; do
+                sm_url=$(echo "$sm_url" | tr -d '\r' | xargs 2>/dev/null || true)
+                [ -n "$sm_url" ] && candidate_sitemaps+=("$sm_url")
+            done <<< "$robots_sitemaps"
+        fi
     fi
 
     # 2. Typische WordPress- und SEO-Sitemap-Pfade ergänzen
@@ -1507,22 +1543,30 @@ function detect_check_paths_from_sitemap() {
                 local sm_type
                 sm_type=$(echo "$parsed" | head -n 1)
                 if [ "$sm_type" = "urlset" ]; then
-                    while IFS= read -r u; do
-                        [ -n "$u" ] && collected_urls+=("$u")
-                    done < <(echo "$parsed" | tail -n +2)
+                    local url_lines=""
+                    url_lines=$(echo "$parsed" | tail -n +2)
+                    if [ -n "$url_lines" ]; then
+                        while IFS= read -r u; do
+                            [ -n "$u" ] && collected_urls+=("$u")
+                        done <<< "$url_lines"
+                    fi
                     break
                 elif [ "$sm_type" = "index" ]; then
                     # Bei Sitemap-Index bevorzugt Seiten-Sitemaps (page) laden, max. 3 Kind-Sitemaps
                     local child_sitemaps_priority=()
                     local child_sitemaps_other=()
-                    while IFS= read -r child_u; do
-                        [ -z "$child_u" ] && continue
-                        if echo "$child_u" | grep -qi "page"; then
-                            child_sitemaps_priority+=("$child_u")
-                        else
-                            child_sitemaps_other+=("$child_u")
-                        fi
-                    done < <(echo "$parsed" | tail -n +2)
+                    local child_lines=""
+                    child_lines=$(echo "$parsed" | tail -n +2)
+                    if [ -n "$child_lines" ]; then
+                        while IFS= read -r child_u; do
+                            [ -z "$child_u" ] && continue
+                            if echo "$child_u" | grep -qi "page"; then
+                                child_sitemaps_priority+=("$child_u")
+                            else
+                                child_sitemaps_other+=("$child_u")
+                            fi
+                        done <<< "$child_lines"
+                    fi
 
                     local ordered_children=("${child_sitemaps_priority[@]}" "${child_sitemaps_other[@]}")
                     local fetched_children=0
@@ -1533,9 +1577,13 @@ function detect_check_paths_from_sitemap() {
                             local child_parsed
                             child_parsed=$(parse_sitemap_locs "$tmp_xml" 2>/dev/null || true)
                             if [ -n "$child_parsed" ] && [ "$(echo "$child_parsed" | head -n 1)" = "urlset" ]; then
-                                while IFS= read -r u; do
-                                    [ -n "$u" ] && collected_urls+=("$u")
-                                done < <(echo "$child_parsed" | tail -n +2)
+                                local child_url_lines=""
+                                child_url_lines=$(echo "$child_parsed" | tail -n +2)
+                                if [ -n "$child_url_lines" ]; then
+                                    while IFS= read -r u; do
+                                        [ -n "$u" ] && collected_urls+=("$u")
+                                    done <<< "$child_url_lines"
+                                fi
                                 fetched_children=$((fetched_children + 1))
                             fi
                         fi

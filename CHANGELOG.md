@@ -7,6 +7,26 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [2.5.1] - 2026-12-05
+
+### Geändert
+- **Prüfung auf PHP-Dateien im Upload-Ordner neu aufgebaut.** Bisher galt jede PHP-Datei unter `wp-content/uploads` als „verdächtig“, betrachtet wurden nur die ersten 30 Treffer bis zur fünften Ordnerebene, genannt wurden drei Beispiele („und N weitere“), und in die Dateien wurde nicht hineingesehen. Auf gesunden Seiten schlug das dauernd an, etwa durch den Vorlagen-Cache von WPML. Jetzt wird jede PHP-Datei eingestuft:
+  - **Auffällig (ACHTUNG):** Der Inhalt führt Eingaben aus der Anfrage aus oder entschlüsselt Code zur Laufzeit und führt ihn aus. Das gilt für jede Datei, auch an einem „erwarteten“ Ort.
+  - **Unbekannt (WARNUNG):** Keinem bekannten Plugin zugeordnet, ohne solche Anzeichen. Jede Datei wird einzeln genannt (bis 25, der Rest steht in der Liste).
+  - **Erwartet (INFO):** Von einem bekannten Plugin erzeugt, erkannt an Pfad und Inhalt: Vorlagen-Cache von WPML, Firewall-Regeln von All-In-One Security. Wird nur als Zahl gemeldet.
+  - Leere `index.php`-Platzhalter werden wie bisher nur gezählt.
+- Die vollständige Liste steht nach jedem Lauf in `status/<projekt>.uploads-php.txt` (Stufe, Pfad relativ zum Upload-Ordner, Begründung). Die Begrenzung auf 30 Treffer und fünf Ebenen entfällt; ab 3000 PHP-Dateien wird gewarnt, dass nur die ersten 3000 geprüft wurden.
+- Unbekannte PHP-Dateien ohne Anzeichen für Schadcode zählen im Fazit der Vorprüfung als Hinweis, nicht mehr als kritische Warnung. Auf den Exit-Code des Backups hat die Prüfung wie bisher keinen Einfluss.
+
+### Hinzugefügt
+- `test_backup_suite.sh`: Test für die Einstufung (jetzt 48 Tests), darunter Schadcode, der sich im Cache-Ordner hinter der Erwartet-Liste verstecken will.
+
+### Bekannt
+- Die Prüfung ist kein Malware-Scanner. Sie erkennt nur einfache, bekannte Muster; verschleierter Schadcode ohne diese Muster erscheint als „unbekannt“.
+- Die Kennung des WPML-Caches (`class __TwigTemplate_…`) ist an nachgestellten Dateien getestet, nicht an einer echten WPML-Installation. Passt sie dort nicht, erscheinen die Dateien als „unbekannt“ statt „erwartet“.
+
+---
+
 ## [2.5.0] - 2026-12-05
 
 ### Behoben

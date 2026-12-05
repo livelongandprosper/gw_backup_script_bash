@@ -28,7 +28,7 @@ before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
 # (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='2.5.0'
+SCRIPT_VERSION='2.5.1'
 
 ###
 # BackupScript zum Backup von Websites
@@ -3730,6 +3730,125 @@ function show_project_data_size() {
 
 # Führt umfassende Pre-Backup & Sicherheitsprüfungen für ein Projekt durch
 # Prüft WordPress Debug-Status, Debug-Logs, PHP-Logs, Upload-Sicherheit/Webshells und DB-Erreichbarkeit
+# Höchstens so viele PHP-Dateien aus dem Upload-Ordner werden einzeln geprüft
+UPLOADS_PHP_GRENZE=3000
+
+# Stuft jede PHP-Datei im Upload-Ordner ein und schreibt die vollständige Liste in eine Datei.
+# PHP-Dateien unter uploads sind nicht von sich aus Schadcode: Manche Plugins legen dort Cache- oder
+# Regeldateien ab. Die Prüfung ist kein Malware-Scanner; sie macht Ungewöhnliches sichtbar und sortiert es.
+#
+# Stufen (eine Zeile je Datei: STUFE<Tab>Pfad relativ zum Upload-Ordner<Tab>Begründung):
+#   AUFFAELLIG   Der Inhalt führt Eingaben aus oder entschlüsselt Code zur Laufzeit. Gilt für JEDE Datei,
+#                auch für solche an einem "erwarteten" Ort, damit sich dort nichts verstecken kann.
+#   ERWARTET     Von einem bekannten Plugin erzeugt, erkannt an Pfad UND Inhalt.
+#   UNBEKANNT    Alles andere.
+#   PLATZHALTER  Kleine index.php ("Silence is golden"); wird nur gezählt.
+#   $1: Upload-Ordner   $2: Zieldatei für die Liste
+# Ergebnis in: UPLOADS_PHP_AUFFAELLIG, UPLOADS_PHP_UNBEKANNT, UPLOADS_PHP_ERWARTET, UPLOADS_PHP_ERWARTET_TEXT,
+#              UPLOADS_PHP_PLATZHALTER, UPLOADS_PHP_ABGESCHNITTEN
+function uploads_php_pruefen() {
+    local uploads_dir="${1%/}"
+    local liste="$2"
+    UPLOADS_PHP_AUFFAELLIG=0
+    UPLOADS_PHP_UNBEKANNT=0
+    UPLOADS_PHP_ERWARTET=0
+    UPLOADS_PHP_ERWARTET_TEXT=""
+    UPLOADS_PHP_PLATZHALTER=0
+    UPLOADS_PHP_ABGESCHNITTEN="false"
+    local erwartet_wpml=0 erwartet_aios=0
+
+    : > "$liste" 2>/dev/null || liste="/dev/null"
+
+    local gefunden=""
+    gefunden="$(find "$uploads_dir" -type f \( -name "*.php" -o -name "*.phtml" -o -name "*.php5" -o -name "*.php7" -o -name "*.phps" -o -name "*.phar" -o -name "*.suspected" \) 2>/dev/null | LC_ALL=C sort)"
+    [ -n "$gefunden" ] || return 0
+
+    # Starke Anzeichen: Eingaben werden ausgeführt, oder Code wird zur Laufzeit entschlüsselt und ausgeführt
+    local muster_eingabe='(eval|assert|system|exec|shell_exec|passthru|popen|proc_open|create_function)[[:space:]]*\([^;]*\$_(POST|GET|REQUEST|COOKIE|SERVER|FILES)'
+    local muster_entschluesseln='(eval|assert|create_function)[[:space:]]*\([^;]*(base64_decode|gzinflate|gzuncompress|str_rot13|strrev)[[:space:]]*\('
+    # Schwächere Aufrufe: In einer reinen Daten- oder Platzhalterdatei haben sie nichts verloren
+    local muster_aufrufe='(eval|assert|base64_decode|gzinflate|system|exec|shell_exec|passthru|\$_POST|\$_GET|\$_REQUEST|\$_COOKIE|file_get_contents|curl_exec|include|require)'
+
+    local anzahl=0 f rel name_klein groesse stufe grund
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        anzahl=$((anzahl + 1))
+        if [ "$anzahl" -gt "$UPLOADS_PHP_GRENZE" ]; then
+            UPLOADS_PHP_ABGESCHNITTEN="true"
+            break
+        fi
+        rel="${f#"$uploads_dir"/}"
+        name_klein="$(basename "$f" | tr '[:upper:]' '[:lower:]')"
+        stufe="UNBEKANNT"
+        grund="keinem bekannten Plugin zugeordnet"
+
+        if LC_ALL=C grep -Eiq "$muster_eingabe" "$f" 2>/dev/null; then
+            stufe="AUFFAELLIG"
+            grund="führt Eingaben aus der Anfrage aus"
+        elif LC_ALL=C grep -Eiq "$muster_entschluesseln" "$f" 2>/dev/null; then
+            stufe="AUFFAELLIG"
+            grund="entschlüsselt Code zur Laufzeit und führt ihn aus"
+        elif [ "$name_klein" = "index.php" ]; then
+            groesse=$(get_file_size_bytes "$f")
+            if [ "$groesse" -le 350 ] && ! LC_ALL=C grep -Eiq "$muster_aufrufe" "$f" 2>/dev/null; then
+                stufe="PLATZHALTER"
+                grund="leere index.php"
+            fi
+        elif [[ "$rel" =~ ^cache/wpml/twig/[0-9a-f]{2}/[0-9a-f]{64}\.php$ ]] && LC_ALL=C grep -Eq 'class __TwigTemplate_[0-9a-f]{32,}' "$f" 2>/dev/null; then
+            stufe="ERWARTET"
+            grund="Vorlagen-Cache von WPML"
+            erwartet_wpml=$((erwartet_wpml + 1))
+        elif [ "$rel" = "aios/firewall-rules/settings.php" ] && ! LC_ALL=C grep -Eiq "$muster_aufrufe" "$f" 2>/dev/null; then
+            stufe="ERWARTET"
+            grund="Firewall-Regeln von All-In-One Security"
+            erwartet_aios=$((erwartet_aios + 1))
+        fi
+
+        case "$stufe" in
+            AUFFAELLIG) UPLOADS_PHP_AUFFAELLIG=$((UPLOADS_PHP_AUFFAELLIG + 1)) ;;
+            UNBEKANNT) UPLOADS_PHP_UNBEKANNT=$((UPLOADS_PHP_UNBEKANNT + 1)) ;;
+            ERWARTET) UPLOADS_PHP_ERWARTET=$((UPLOADS_PHP_ERWARTET + 1)) ;;
+            PLATZHALTER) UPLOADS_PHP_PLATZHALTER=$((UPLOADS_PHP_PLATZHALTER + 1)) ;;
+        esac
+        printf '%s\t%s\t%s\n' "$stufe" "$rel" "$grund" >> "$liste"
+    done <<< "$gefunden"
+
+    local teile=()
+    [ "$erwartet_wpml" -gt 0 ] && teile+=("WPML-Cache: $erwartet_wpml")
+    [ "$erwartet_aios" -gt 0 ] && teile+=("All-In-One Security: $erwartet_aios")
+    local IFS_ALT="$IFS"
+    IFS=','
+    UPLOADS_PHP_ERWARTET_TEXT="${teile[*]}"
+    IFS="$IFS_ALT"
+    UPLOADS_PHP_ERWARTET_TEXT="${UPLOADS_PHP_ERWARTET_TEXT//,/, }"
+    return 0
+}
+
+# Gibt die Zeilen einer Stufe aus der Liste von uploads_php_pruefen aus (höchstens 25, der Rest steht in der Liste).
+#   $1: Listen-Datei   $2: Stufe   $3: Log-Datei (optional)
+function uploads_php_zeilen_ausgeben() {
+    local liste="$1"
+    local stufe="$2"
+    local log_target="${3:-}"
+    local zeile_stufe rel grund gezeigt=0 gesamt=0
+    while IFS=$'\t' read -r zeile_stufe rel grund; do
+        [ "$zeile_stufe" = "$stufe" ] || continue
+        gesamt=$((gesamt + 1))
+        [ "$gesamt" -le 25 ] || continue
+        gezeigt=$((gezeigt + 1))
+        printf '               - %s (%s)\n' "$rel" "$grund"
+        if [ -n "$log_target" ] && [ -f "$log_target" ]; then
+            printf '               - %s (%s)\n' "$rel" "$grund" >> "$log_target"
+        fi
+    done < "$liste"
+    if [ "$gesamt" -gt "$gezeigt" ]; then
+        printf '               ... und %d weitere, siehe %s\n' "$((gesamt - gezeigt))" "$liste"
+        if [ -n "$log_target" ] && [ -f "$log_target" ]; then
+            printf '               ... und %d weitere, siehe %s\n' "$((gesamt - gezeigt))" "$liste" >> "$log_target"
+        fi
+    fi
+}
+
 function run_pre_backup_checks() {
     local project_env_file="$1"
     local log_target="${2:-}"
@@ -3886,67 +4005,37 @@ function run_pre_backup_checks() {
         fi
 
         # f) Rudimentärer Sicherheits- / Hack-Check
-        # 1. PHP-Dateien im Upload-Ordner
+        # 1. PHP-Dateien im Upload-Ordner (siehe uploads_php_pruefen)
         local uploads_dir="$wp_root_dir/wp-content/uploads"
         if [ -d "$uploads_dir" ]; then
-            local raw_susp_php_files=()
-            local uploads_find_out=""
-            uploads_find_out=$(find "$uploads_dir" -maxdepth 5 -type f \( -name "*.php" -o -name "*.phtml" -o -name "*.php5" -o -name "*.php7" -o -name "*.phps" -o -name "*.suspected" \) 2>/dev/null | head -n 30)
-            if [ -z "$uploads_find_out" ]; then
-                # Fallback für Systeme ohne -maxdepth (z.B. SunOS/Solaris)
-                uploads_find_out=$(find "$uploads_dir" -type f \( -name "*.php" -o -name "*.phtml" -o -name "*.php5" -o -name "*.php7" -o -name "*.phps" -o -name "*.suspected" \) 2>/dev/null | head -n 30)
-            fi
-            if [ -n "$uploads_find_out" ]; then
-                while IFS= read -r f; do
-                    [ -n "$f" ] && raw_susp_php_files+=("$f")
-                done <<< "$uploads_find_out"
-            fi
+            local uploads_liste="$basename/status/${p_basis}.uploads-php.txt"
+            ensure_webroot_protection "$basename/status" "deny_all" 2>/dev/null || mkdir -p "$basename/status" 2>/dev/null
+            uploads_php_pruefen "$uploads_dir" "$uploads_liste"
 
-            local susp_php_files=()
-            local ignored_placeholder_count=0
-            for f in "${raw_susp_php_files[@]}"; do
-                local f_name
-                f_name="$(basename "$f")"
-                local f_name_lower
-                f_name_lower="$(echo "$f_name" | tr '[:upper:]' '[:lower:]')"
-                local f_size
-                f_size=$(get_file_size_bytes "$f")
-
-                # Wenn es sich um eine Standard WordPress Platzhalter index.php handelt (<= 350 Bytes)
-                # und kein verdächtiger ausführbarer Code / Webshell-Muster darin enthalten ist
-                if [ "$f_name_lower" == "index.php" ] && [ "$f_size" -le 350 ]; then
-                    if grep -Eq 'Silence is golden' "$f" 2>/dev/null; then
-                        ignored_placeholder_count=$((ignored_placeholder_count + 1))
-                        continue
-                    fi
-                    # Falls kein 'Silence is golden', aber nur harmloser Header/Kommentar ohne bösartige Aufrufe
-                    if ! grep -Eiq '(eval|assert|base64_decode|gzinflate|system|exec|shell_exec|passthru|\$_POST|\$_GET|\$_REQUEST|\$_COOKIE|file_get_contents|curl_exec|include|require)' "$f" 2>/dev/null; then
-                        ignored_placeholder_count=$((ignored_placeholder_count + 1))
-                        continue
-                    fi
-                fi
-                susp_php_files+=("$f")
-            done
-
-            if [ "${#susp_php_files[@]}" -gt 0 ]; then
-                local num_susp=${#susp_php_files[@]}
-                local sample_names=""
-                for sf in "${susp_php_files[@]:0:3}"; do
-                    sample_names+="'$sf', "
-                done
-                sample_names="${sample_names%, }"
-                if [ "$num_susp" -gt 3 ]; then
-                    sample_names+=" (und $((num_susp - 3)) weitere)"
-                fi
-                log_check_item "ALERT" "Verdächtige PHP-Dateien in '$uploads_dir' gefunden (${num_susp} Datei(en): ${sample_names})!" "$log_target" "Uploads sollten keine PHP-Dateien enthalten (Malware / Webshell-Gefahr!)."
+            if [ "$UPLOADS_PHP_AUFFAELLIG" -gt 0 ]; then
+                log_check_item "ALERT" "$UPLOADS_PHP_AUFFAELLIG PHP-Datei(en) im Upload-Ordner mit Anzeichen für Schadcode:" "$log_target" "Der Inhalt führt Eingaben aus oder entschlüsselt Code zur Laufzeit. Bitte ansehen. Vollständige Liste: $uploads_liste"
+                uploads_php_zeilen_ausgeben "$uploads_liste" "AUFFAELLIG" "$log_target"
                 check_alert_count=$((check_alert_count + 1))
-            else
-                if [ "$ignored_placeholder_count" -gt 0 ]; then
-                    log_check_item "OK" "Upload-Ordner ('$uploads_dir') ist frei von verdächtigen PHP-Skripten ($ignored_placeholder_count Standard-Platzhalter index.php ignoriert)" "$log_target"
+            fi
+            if [ "$UPLOADS_PHP_UNBEKANNT" -gt 0 ]; then
+                log_check_item "WARN" "$UPLOADS_PHP_UNBEKANNT unbekannte PHP-Datei(en) im Upload-Ordner '$uploads_dir':" "$log_target" "Kein Anzeichen für Schadcode gefunden, aber auch keinem bekannten Plugin zugeordnet. Vollständige Liste: $uploads_liste"
+                uploads_php_zeilen_ausgeben "$uploads_liste" "UNBEKANNT" "$log_target"
+                check_warn_count=$((check_warn_count + 1))
+            fi
+            if [ "$UPLOADS_PHP_ERWARTET" -gt 0 ]; then
+                log_check_item "INFO" "$UPLOADS_PHP_ERWARTET erwartete, von Plugins erzeugte PHP-Datei(en) im Upload-Ordner ($UPLOADS_PHP_ERWARTET_TEXT)" "$log_target"
+            fi
+            if [ "$UPLOADS_PHP_AUFFAELLIG" -eq 0 ] && [ "$UPLOADS_PHP_UNBEKANNT" -eq 0 ]; then
+                if [ "$UPLOADS_PHP_PLATZHALTER" -gt 0 ]; then
+                    log_check_item "OK" "Upload-Ordner ('$uploads_dir') ist frei von unbekannten PHP-Skripten ($UPLOADS_PHP_PLATZHALTER Standard-Platzhalter index.php ignoriert)" "$log_target"
                 else
-                    log_check_item "OK" "Upload-Ordner ('$uploads_dir') ist frei von verdächtigen PHP-Skripten" "$log_target"
+                    log_check_item "OK" "Upload-Ordner ('$uploads_dir') ist frei von unbekannten PHP-Skripten" "$log_target"
                 fi
                 check_ok_count=$((check_ok_count + 1))
+            fi
+            if [ "$UPLOADS_PHP_ABGESCHNITTEN" = "true" ]; then
+                log_check_item "WARN" "Im Upload-Ordner liegen mehr als $UPLOADS_PHP_GRENZE PHP-Dateien; geprüft wurden nur die ersten $UPLOADS_PHP_GRENZE." "$log_target"
+                check_warn_count=$((check_warn_count + 1))
             fi
         fi
 

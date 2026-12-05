@@ -827,6 +827,60 @@ DB_1_PASSWORD='$TEST_ARM_PASSWORD'
 EOF
 }
 
+t_uploads_php_einstufung() {
+    local dir up
+    dir="$(new_workdir uploads_php)"
+    up="$dir/site/wp-content/uploads"
+    mkdir -p "$up/2026/12" "$up/aios/firewall-rules" "$up/cache/wpml/twig/06" "$up/cache/wpml/twig/ab" "$up/a/b/c/d/e/f/g" "$up/wpforms"
+    local hash64="0643d7dfd8ef1d85365c5900e139d418d476ebbad0ceecc308f86afb21d2dc28"
+    # Platzhalter
+    printf '<?php\n// Silence is golden.\n' > "$up/index.php"
+    printf '<?php\n// Silence is golden.\n' > "$up/wpforms/index.php"
+    # Erwartet: Vorlagen-Cache von WPML (Pfad UND Inhalt passen), 40 Stück - mehr als die frühere Grenze von 30 Treffern
+    local i name
+    for i in $(seq 10 49); do
+        name="${i}${hash64:2}"
+        printf '<?php\n\nuse WPML\\Core\\Twig\\Template;\n\nclass __TwigTemplate_%s extends Template\n{\n    protected function doDisplay(array $context, array $blocks = [])\n    {\n        echo "<p>Hallo</p>";\n    }\n}\n' "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd${i}" > "$up/cache/wpml/twig/06/$name.php"
+    done
+    # Am erwarteten Ort, aber ohne die Kennung des Vorlagen-Caches: bleibt unbekannt
+    printf '<?php\necho "nur so";\n' > "$up/cache/wpml/twig/ab/ab${hash64:2}.php"
+    # Am erwarteten Ort MIT Kennung, aber mit Schadcode: auffällig, nicht erwartet
+    printf '<?php\nclass __TwigTemplate_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef extends Template {}\n@eval($_POST["c"]);\n' > "$up/cache/wpml/twig/ab/cd${hash64:2}.php"
+    # Erwartet: Regeln von All-In-One Security (reine Daten)
+    printf '<?php __halt_compiler();\n{"rules":{"6g":true},"ip":["203.0.113.5"]}\n' > "$up/aios/firewall-rules/settings.php"
+    # Unbekannt, harmlos
+    printf '<?php\necho date("Y");\n' > "$up/2026/12/harmlos.php"
+    # Unbekannt, sehr tief (früher jenseits der Suchtiefe)
+    printf '<?php\nreturn [1, 2, 3];\n' > "$up/a/b/c/d/e/f/g/tief.php"
+    # Auffällig: klassische Hintertüren
+    printf '<?php eval(base64_decode("ZWNobyAxOw=="));\n' > "$up/2026/12/bild.php"
+    printf '<?php\n$a = "x";\nsystem( $_GET["cmd"] );\n' > "$up/2026/shell.phtml"
+    # Kein PHP: wird nicht betrachtet
+    echo "bild" > "$up/2026/12/foto.jpg"
+
+    local ergebnis
+    ergebnis="$( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; uploads_php_pruefen "$up" "$dir/liste.txt"; echo "$UPLOADS_PHP_AUFFAELLIG|$UPLOADS_PHP_UNBEKANNT|$UPLOADS_PHP_ERWARTET|$UPLOADS_PHP_PLATZHALTER|$UPLOADS_PHP_ERWARTET_TEXT|$UPLOADS_PHP_ABGESCHNITTEN" )"
+    [ "$ergebnis" = "3|3|41|2|WPML-Cache: 40, All-In-One Security: 1|false" ] || { cat "$dir/liste.txt" | grep -v ERWARTET; fail "Einstufung: '$ergebnis' statt '3|3|41|2|WPML-Cache: 40, All-In-One Security: 1|false'"; return 1; }
+    [ "$(wc -l < "$dir/liste.txt" | tr -d ' ')" = "49" ] || { fail "Die Liste ist nicht vollständig ($(wc -l < "$dir/liste.txt") statt 49 Zeilen)"; return 1; }
+    local liste
+    liste="$(cat "$dir/liste.txt")"
+    [[ "$liste" == *$'AUFFAELLIG\t2026/12/bild.php\tentschlüsselt Code zur Laufzeit und führt ihn aus'* ]] || { fail "eval(base64_decode) wird nicht als auffällig gelistet"; return 1; }
+    [[ "$liste" == *$'AUFFAELLIG\t2026/shell.phtml\tführt Eingaben aus der Anfrage aus'* ]] || { fail "system(\$_GET) wird nicht als auffällig gelistet"; return 1; }
+    [[ "$liste" == *$'AUFFAELLIG\tcache/wpml/twig/ab/cd'* ]] || { fail "Schadcode im Cache-Ordner versteckt sich hinter der Erwartet-Liste"; return 1; }
+    [[ "$liste" == *$'UNBEKANNT\ta/b/c/d/e/f/g/tief.php'* ]] || { fail "Tief liegende Datei fehlt in der Liste"; return 1; }
+    [[ "$liste" == *$'UNBEKANNT\tcache/wpml/twig/ab/ab'* ]] || { fail "Datei im Cache-Ordner ohne Kennung gilt fälschlich als erwartet"; return 1; }
+
+    # Ausgabe einer Stufe: jede Datei einzeln, relativ zum Upload-Ordner
+    local ausgabe
+    ausgabe="$( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; uploads_php_zeilen_ausgeben "$dir/liste.txt" "UNBEKANNT" )"
+    [ "$(printf '%s\n' "$ausgabe" | wc -l | tr -d ' ')" = "3" ] && [[ "$ausgabe" == *"- 2026/12/harmlos.php (keinem bekannten Plugin zugeordnet)"* ]] || { echo "$ausgabe"; fail "Die unbekannten Dateien werden nicht einzeln ausgegeben"; return 1; }
+
+    # Leerer Upload-Ordner: nichts gefunden, keine Fehler
+    mkdir -p "$dir/leer"
+    ergebnis="$( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; uploads_php_pruefen "$dir/leer" "$dir/liste_leer.txt"; echo "$UPLOADS_PHP_AUFFAELLIG|$UPLOADS_PHP_UNBEKANNT|$UPLOADS_PHP_ERWARTET|$UPLOADS_PHP_PLATZHALTER" )"
+    [ "$ergebnis" = "0|0|0|0" ] || fail "Leerer Upload-Ordner: '$ergebnis' statt '0|0|0|0'"
+}
+
 t_definer_schreibweisen() {
     local dir
     dir="$(new_workdir definer)"
@@ -2078,6 +2132,7 @@ run_test "Roundtrip mit mysqldump/mariadb-dump" t_roundtrip_mysqldump
 run_test "Roundtrip mit PHP-Dumper (mysqli)" t_roundtrip_php_mysqli
 run_test "Roundtrip mit PHP-Dumper (PDO)" t_roundtrip_php_pdo
 run_test "Roundtrip: automatischer PHP-Fallback ohne mysqldump (Cron)" t_roundtrip_automatischer_php_fallback
+run_test "PHP-Dateien im Upload-Ordner: erwartet, unbekannt, auffällig; vollständige Liste" t_uploads_php_einstufung
 run_test "DEFINER-Bereinigung: alle Schreibweisen, Daten bleiben unberührt" t_definer_schreibweisen
 run_test "Gescheiterte Nachbearbeitung: Warnung, Dump bleibt vollständig" t_nachbearbeitung_scheitert_ist_warnung
 run_test "Ohne Recht EVENT: Backup läuft, Hinweis statt Abbruch" t_events_ohne_recht

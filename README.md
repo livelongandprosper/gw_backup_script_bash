@@ -302,7 +302,7 @@ Vor Backups (besonders vor CMS-/Plugin-Updates) führt das Skript automatische P
 - **PHP Error-Logs:** Auffinden von `error_log`-Dateien in Haupt- und Admin-Verzeichnissen.
 - **Wartungsmodus:** Erkennung von aktiven `.maintenance`-Dateien.
 - **Sicherheits- & Malware-Heuristik (Hacks):**
-  - **Uploads-Ordner:** Aufspüren verdächtiger PHP-Skripte (`*.php`, `*.phtml`, `*.suspected`) in `wp-content/uploads/` (häufiges Indiz für eingeschleuste Webshells).
+  - **Uploads-Ordner:** Jede PHP-Datei in `wp-content/uploads/` wird eingestuft: *auffällig* (führt Eingaben aus oder entschlüsselt Code zur Laufzeit), *unbekannt* (keinem bekannten Plugin zugeordnet) oder *erwartet* (von einem bekannten Plugin erzeugt, erkannt an Pfad und Inhalt, z. B. Vorlagen-Cache von WPML). Die vollständige Liste steht in `status/<projekt>.uploads-php.txt`. Kein Malware-Scanner: Die Prüfung macht Ungewöhnliches sichtbar.
   - **Kern-Dateien:** Prüfung von `wp-config.php` und `index.php` auf verdächtige Code-Verschleierungsmuster (`eval(base64_decode...)`).
   - **Versteckte Skripte:** Suche nach versteckten PHP-Dateien (`.*.php`).
 - **Datenbank-Erreichbarkeit:** Live-Verbindungstest und Ermittlung der vorhandenen Tabellenanzahl vor Beginn des Dumps.

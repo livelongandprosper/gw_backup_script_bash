@@ -272,6 +272,11 @@ noch einmal ausdrücklich mit `ja` bestätigt werden, da die Zieldatenbank dabei
 überschrieben wird. Eine leere oder ungültige Auswahl bricht den Vorgang ab. `--restore` funktioniert immer nur für ein einzelnes
 Projekt (kein `--project=alle`).
 
+Dumps neuerer `mariadb-dump`-Versionen beginnen mit einer Sandbox-Zeile, die verhindert, dass ein manipulierter Dump
+beim Einspielen Befehle auf dem eigenen Rechner ausführt. Kennt der Client den Sandbox-Modus, importiert `--restore`
+immer mit `--sandbox`. Kennt er ihn nicht (MySQL, ältere MariaDB), wird genau diese Zeile übersprungen und, soweit
+vorhanden, `--binary-mode` als Ersatzschutz gesetzt. Der Dump selbst bleibt unverändert.
+
 ### Größe des Datenordners anzeigen ###
 Beim Einrichten eines Projekts (Setup-Assistent) wird nach dem Website-Ordner
 gefragt, der gesichert werden soll. Existiert dieser Ordner bereits, kann
@@ -321,10 +326,10 @@ Das Skript ist so konzipiert, dass es sowohl **außerhalb des Webroots** (empfoh
    - Automatische Erkennung von `mysqldump`, `mariadb-dump` sowie gängigen Sonderpfaden (optional über `MYSQLDUMP_BIN` in `.env.<projekt>` konfigurierbar).
    - Fehlt ein natives Dump-Binary auf dem Server (Exit-Code `127`), steht ein integrierter PHP-Datenbank-Dumper (`mysqli` / `PDO_MySQL`) als Fallback bereit; im interaktiven Betrieb wird direkt die Aktivierung (`MYSQLDUMP_BIN='php-fallback'`) oder die Angabe eines eigenen Pfads angeboten.
    - Exit-Codes von `mysqldump`/`mariadb-dump` und `zip` werden explizit geprüft. Sollte ein Dump fehlschlagen, wird der Vorgang abgebrochen und keine unvollständige oder leere Backup-Datei erstellt.
-   - Standardmäßig werden Tabellenstrukturen, Daten, Routines (`--routines`), Triggers (`--triggers`), `--quick`, `--max_allowed_packet=512M` und `--default-character-set=utf8mb4` verwendet.
+   - Standardmäßig werden Tabellenstrukturen, Daten, Routines (`--routines`), Triggers (`--triggers`), Events (`--events`; ohne das Recht `EVENT` wird mit einem Hinweis ohne Events gesichert), `--quick`, `--max_allowed_packet=512M` und `--default-character-set=utf8mb4` verwendet.
    - Kompatibilität mit MySQL 8.0 und Managed Cloud DBs wird automatisch sichergestellt (`--column-statistics=0` und `--set-gtid-purged=OFF`, sofern vom Client unterstützt).
    - `DEFINER`-Deklarationen werden automatisch und portabel bereinigt (`CURRENT_USER`), um Restores auf anderen Servern zu vereinfachen. Bearbeitet werden nur Strukturzeilen, Inhalte in den Daten bleiben unverändert.
-   - Der PHP-Dumper sichert Tabellen, Daten und Views (Binärdaten als Hex-Literal). Trigger, Routinen und Events sichert er **nicht** – dafür wird `mysqldump`/`mariadb-dump` benötigt.
+   - Der PHP-Dumper sichert Tabellen, Daten, Views, Trigger, Prozeduren, Funktionen und Events (Binärdaten als Hex-Literal). Lässt sich eines dieser Objekte mangels Rechten nicht lesen, endet der Lauf als Warnung (Exit-Code `1`) und das Protokoll nennt das Objekt.
 5. **Robustes Dateihandling & Bereinigung:**
    - Archivierung via `zip -y` (symbolische Links werden als Symlinks erhalten und führen nicht zu Endlosschleifen oder doppeltem Packen).
    - Umfassende Standard-Ausschlüsse für WordPress (Caches, BackWPup-, UpdraftPlus-, Duplicator-, WPvivid-, WP-STAGING-, Ai1wm-, BackupBuddy-/Solid-Backups-, Backuply-, BoldGrid-, WP-Time-Capsule-, Backup-Guard- und BackUpWordPress-Archive, Debug-/Error-Logs, Wordfence-Logs, `.DS_Store`, `node_modules`).

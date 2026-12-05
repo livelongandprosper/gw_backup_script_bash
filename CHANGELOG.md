@@ -7,6 +7,29 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [2.5.0] - 2026-12-05
+
+### Behoben
+- **PHP-Datenbank-Dumper sicherte keine Trigger, Prozeduren, Funktionen und Events:** Auf Servern ohne `mysqldump`/`mariadb-dump` fehlten diese Objekte im Backup, ohne dass es gemeldet wurde. Der PHP-Dumper sichert sie jetzt mit, samt den Sitzungseinstellungen (`sql_mode`, Zeichensatz, Sortierung, bei Events die Zeitzone), unter denen sie angelegt wurden. Trigger stehen nach den Daten, damit sie beim Wiederherstellen nicht auslösen.
+- **Events fehlten auch im Backup mit `mysqldump`/`mariadb-dump`:** Der Aufruf enthielt `--routines` und `--triggers`, aber nicht `--events`. Events werden jetzt mitgesichert. Fehlt dem Datenbankbenutzer das Recht `EVENT`, wird die Datenbank mit einem Hinweis ohne Events gesichert, statt abzubrechen.
+- **Views, die auf anderen Views aufbauen (PHP-Dumper):** Die Wiederherstellung scheiterte, wenn die abhängige View im Alphabet vor ihrer Grundlage stand. Der Dump legt jetzt zuerst Platzhalter für alle Views an und ersetzt sie danach durch die echten Views.
+- **Wiederherstellung von Dumps neuerer `mariadb-dump`-Versionen mit MySQL- oder älteren MariaDB-Clients:** Diese Dumps beginnen mit einer Sandbox-Zeile (`/*M!999999\- enable the sandbox mode */`), an der solche Clients mit „Unknown command '\-'“ abbrechen. `--restore` erkennt das und überspringt genau diese Zeile; als Ersatzschutz wird `--binary-mode` gesetzt, wenn der Client es kennt. Clients, die den Sandbox-Modus kennen, importieren jetzt immer mit `--sandbox`. Der Dump selbst bleibt unverändert.
+- **DEFINER-Bereinigung:** Besitzer mit Leerzeichen im Namen (`` `mein benutzer`@`localhost` ``) wurden nicht ersetzt. Erkannt werden jetzt Backticks, einfache und doppelte Anführungszeichen und Namen ohne Anführungszeichen, auch gemischt und mit Leerraum um `=` und `@`. Unbekannte Schreibweisen bleiben unverändert und werden gezählt und gemeldet. Das frühere allgemeine Muster entfällt.
+- **Gescheiterte Nachbearbeitung wurde als „erledigt.“ gemeldet:** Scheitert die DEFINER-Bereinigung (z. B. bei vollem Speicher), bleibt der Dump unverändert und vollständig, der Lauf endet aber als Warnung (Exit-Code `1`) mit klarer Meldung.
+
+### Geändert
+- Kann der PHP-Dumper eine Routine, eine View, einen Trigger oder ein Event nicht lesen (fehlende Rechte), endet der Lauf als Warnung (Exit-Code `1`). Tabellen und Daten sind gesichert, das fehlende Objekt wird im Protokoll benannt.
+
+### Hinzugefügt
+- `test_backup_suite.sh`: 5 weitere Tests (jetzt 47). Die Testdatenbank enthält zusätzlich zwei Trigger, eine Prozedur, eine Funktion, ein Event, eine View auf eine View und eine View mit fremdem Besitzer; alle Roundtrip-Tests vergleichen diese Objekte nach der Wiederherstellung mit dem Original.
+
+### Bekannt
+- Nicht geprüft mit einem echten MySQL-Client und nicht mit MySQL 8 als Server: Die Tests liefen mit MariaDB 10.11 (Server und Client). Der Client ohne Sandbox-Modus ist im Test nachgestellt.
+- Namen von Besitzern, die selbst einen Backtick enthalten, erkennt die DEFINER-Bereinigung nicht.
+- Hat ein Datenbankbenutzer nicht einmal das Recht, eine Routine zu sehen, taucht sie in keiner Liste auf und fehlt im Backup ohne Warnung. Das gilt für beide Dump-Verfahren.
+
+---
+
 ## [2.4.1] - 2026-12-03
 
 ### Behoben

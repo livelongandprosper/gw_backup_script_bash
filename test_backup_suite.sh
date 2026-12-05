@@ -31,6 +31,9 @@ TEST_DB_HOST="${TEST_DB_HOST:-localhost}"
 TEST_DB_USER="${TEST_DB_USER:-root}"
 TEST_DB_PASSWORD="${TEST_DB_PASSWORD-root}"
 TEST_DB_NAME="backuptest_$$"
+# Datenbankbenutzer mit wenigen Rechten (für Tests zu fehlenden Rechten), wird am Ende gelöscht
+TEST_ARM_USER="bt_arm_$$"
+TEST_ARM_PASSWORD="arm-$$-Passwort"
 
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/backup_suite_test.XXXXXX")"
 TEST_TMP="$(cd "$TEST_TMP" && pwd -P)"
@@ -105,6 +108,7 @@ sql() {
 cleanup() {
     if [ "$DB_AVAILABLE" = "true" ]; then
         sql "" "DROP DATABASE IF EXISTS \`$TEST_DB_NAME\`; DROP DATABASE IF EXISTS \`${TEST_DB_NAME}_b\`;" >/dev/null 2>&1 || true
+        sql "" "DROP USER IF EXISTS '$TEST_ARM_USER'@'localhost'; DROP USER IF EXISTS '$TEST_ARM_USER'@'%';" >/dev/null 2>&1 || true
     fi
     if [ -n "$SSHD_PID" ]; then
         kill "$SSHD_PID" >/dev/null 2>&1 || true
@@ -254,6 +258,38 @@ create_test_database() {
         CREATE TABLE leere_tabelle (id INT PRIMARY KEY);
 
         CREATE VIEW v_titel AS SELECT ID, post_title FROM wp_posts WHERE menu_order >= 0;
+        -- View auf eine View, im Alphabet VOR ihrer Grundlage: Beim Wiederherstellen zählt die Abhängigkeit, nicht der Name
+        CREATE VIEW a_view_auf_view AS SELECT ID FROM v_titel WHERE ID > 1;
+
+        -- Trigger, Prozedur, Funktion und Event, jeweils mit mehreren Anweisungen und Semikolons im Rumpf
+        CREATE TABLE protokoll (id INT AUTO_INCREMENT PRIMARY KEY, eintrag VARCHAR(100));
+        CREATE TABLE auftraege (id INT PRIMARY KEY, betrag DECIMAL(10,2));
+        DELIMITER ;;
+        CREATE TRIGGER auftrag_neu AFTER INSERT ON auftraege FOR EACH ROW BEGIN
+            INSERT INTO protokoll (eintrag) VALUES (CONCAT('neu ', NEW.id));
+            INSERT INTO protokoll (eintrag) VALUES ('Text mit ; Semikolon und ''Hochkomma''');
+        END;;
+        CREATE TRIGGER auftrag_weg BEFORE DELETE ON auftraege FOR EACH ROW INSERT INTO protokoll (eintrag) VALUES (CONCAT('weg ', OLD.id));;
+        CREATE PROCEDURE summe_auftraege(OUT gesamt DECIMAL(12,2)) BEGIN
+            DECLARE zwischen DECIMAL(12,2);
+            SELECT COALESCE(SUM(betrag), 0) INTO zwischen FROM auftraege;
+            SET gesamt = zwischen;
+        END;;
+        CREATE FUNCTION doppelt(x INT) RETURNS INT DETERMINISTIC BEGIN
+            DECLARE y INT;
+            SET y = x * 2;
+            RETURN y;
+        END;;
+        CREATE EVENT aufraeumen ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 00:00:00' ON COMPLETION PRESERVE DISABLE DO BEGIN
+            DELETE FROM protokoll WHERE id < 0;
+            DELETE FROM protokoll WHERE eintrag = 'nie; vorhanden';
+        END;;
+        DELIMITER ;
+        -- Der Trigger schreibt beim Einfügen ins Protokoll: Ein Restore darf diese Einträge nicht verdoppeln
+        INSERT INTO auftraege VALUES (1, 10.50), (2, 20.00), (3, 0.25);
+        DELETE FROM auftraege WHERE id = 3;
+        -- Besitzer mit Leerzeichen im Namen (den Benutzer gibt es nicht; die Datenbank warnt nur)
+        CREATE DEFINER=\`test benutzer\`@\`localhost\` SQL SECURITY INVOKER VIEW v_fremder_besitzer AS SELECT id FROM auftraege;
     " || return 1
 }
 
@@ -270,6 +306,11 @@ db_fingerprint() {
             "$(sql "$dbname" "SELECT COUNT(*) FROM \`$t\`;")"
     done <<< "$tables"
     printf 'view|%s\n' "$(sql "$dbname" "SELECT COUNT(*) FROM v_titel;" 2>&1)"
+    printf 'view2|%s\n' "$(sql "$dbname" "SELECT CONCAT((SELECT COUNT(*) FROM a_view_auf_view), '/', (SELECT COUNT(*) FROM v_fremder_besitzer));" 2>&1)"
+    printf 'trigger|%s\n' "$(sql "$dbname" "SELECT GROUP_CONCAT(CONCAT(TRIGGER_NAME, ':', ACTION_TIMING, ':', EVENT_MANIPULATION, ':', EVENT_OBJECT_TABLE, ':', MD5(ACTION_STATEMENT), ':', SQL_MODE) ORDER BY TRIGGER_NAME SEPARATOR '|') FROM information_schema.triggers WHERE TRIGGER_SCHEMA='$dbname';" 2>&1)"
+    printf 'routinen|%s\n' "$(sql "$dbname" "SELECT GROUP_CONCAT(CONCAT(ROUTINE_TYPE, ':', ROUTINE_NAME, ':', MD5(ROUTINE_DEFINITION), ':', SQL_MODE) ORDER BY ROUTINE_NAME SEPARATOR '|') FROM information_schema.routines WHERE ROUTINE_SCHEMA='$dbname';" 2>&1)"
+    printf 'events|%s\n' "$(sql "$dbname" "SELECT GROUP_CONCAT(CONCAT(EVENT_NAME, ':', STATUS, ':', INTERVAL_VALUE, INTERVAL_FIELD, ':', STARTS, ':', ON_COMPLETION, ':', MD5(EVENT_DEFINITION)) ORDER BY EVENT_NAME SEPARATOR '|') FROM information_schema.events WHERE EVENT_SCHEMA='$dbname';" 2>&1)"
+    printf 'funktion|%s\n' "$(sql "$dbname" "SELECT doppelt(21);" 2>&1)"
     printf 'hex|%s\n' "$(sql "$dbname" "SELECT CONCAT(MD5(GROUP_CONCAT(HEX(daten) ORDER BY id)), ' kurz=', GROUP_CONCAT(HEX(kurz) ORDER BY id), ' bits=', GROUP_CONCAT(HEX(bits) ORDER BY id)) FROM binaerdaten;" 2>&1)"
     printf 'opt|%s\n' "$(sql "$dbname" "SELECT MD5(GROUP_CONCAT(option_name, '=', option_value ORDER BY option_id SEPARATOR '|')) FROM wp_options;" 2>&1)"
 }
@@ -764,6 +805,229 @@ t_db_host_mit_port_und_socket() {
         fi
     fi
     return 0
+}
+
+# Legt den Benutzer mit wenigen Rechten an. $1: Liste der Rechte auf der Testdatenbank
+arm_benutzer_anlegen() {
+    local rechte="$1"
+    sql "" "DROP USER IF EXISTS '$TEST_ARM_USER'@'localhost'; DROP USER IF EXISTS '$TEST_ARM_USER'@'%';
+            CREATE USER '$TEST_ARM_USER'@'localhost' IDENTIFIED BY '$TEST_ARM_PASSWORD';
+            CREATE USER '$TEST_ARM_USER'@'%' IDENTIFIED BY '$TEST_ARM_PASSWORD';
+            GRANT $rechte ON \`$TEST_DB_NAME\`.* TO '$TEST_ARM_USER'@'localhost';
+            GRANT $rechte ON \`$TEST_DB_NAME\`.* TO '$TEST_ARM_USER'@'%';" 2>/dev/null
+}
+
+arm_env_lines() {
+    cat <<EOF
+DB_COUNT='1'
+DB_1_HOST='$TEST_DB_HOST'
+DB_1_NAME='$TEST_DB_NAME'
+DB_1_USER='$TEST_ARM_USER'
+DB_1_PASSWORD='$TEST_ARM_PASSWORD'
+EOF
+}
+
+t_definer_schreibweisen() {
+    local dir
+    dir="$(new_workdir definer)"
+    cat > "$dir/ein.sql" <<'EOF'
+/*M!999999\- enable the sandbox mode */ 
+/*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */
+/*!50003 CREATE*/ /*!50017 DEFINER=`web`@`%`*/ /*!50003 TRIGGER `t` BEFORE INSERT ON `a` FOR EACH ROW SET NEW.x=1 */;;
+CREATE DEFINER=`dbu123`@`10.0.0.%` PROCEDURE `p`()
+CREATE ALGORITHM=UNDEFINED DEFINER=`u`@`h` SQL SECURITY DEFINER VIEW `v` AS select 1 AS `a`;
+/*!50106 CREATE*/ /*!50117 DEFINER=`u`@`h`*/ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 DAY DO select 1 */ ;;
+CREATE DEFINER=`mein benutzer`@`localhost` FUNCTION `f`() RETURNS int
+CREATE DEFINER=root@localhost FUNCTION g() RETURNS int
+CREATE DEFINER='hoch komma'@'%' FUNCTION h() RETURNS int
+CREATE DEFINER="doppelt"@"host.example" FUNCTION i() RETURNS int
+CREATE DEFINER=`gemischt`@'localhost' FUNCTION j() RETURNS int
+CREATE DEFINER = `mit leerraum` @ `localhost` FUNCTION k() RETURNS int
+CREATE DEFINER=CURRENT_USER FUNCTION l() RETURNS int
+CREATE DEFINER=CURRENT_USER() FUNCTION m() RETURNS int
+CREATE DEFINER=<seltsam>@<host> FUNCTION n() RETURNS int
+INSERT INTO `wp_posts` VALUES (1,'Text mit DEFINER=`root`@`localhost` im Inhalt'),(2,'CREATE DEFINER=`a`@`b` x');
+(3,'neue Zeile je Datensatz, DEFINER=`root`@`localhost`'),
+  `spalte` varchar(50) DEFAULT 'DEFINER=a@b',
+EOF
+    cat > "$dir/soll.sql" <<'EOF'
+/*M!999999\- enable the sandbox mode */ 
+/*!50013 DEFINER=CURRENT_USER SQL SECURITY DEFINER */
+/*!50003 CREATE*/ /*!50017 DEFINER=CURRENT_USER*/ /*!50003 TRIGGER `t` BEFORE INSERT ON `a` FOR EACH ROW SET NEW.x=1 */;;
+CREATE DEFINER=CURRENT_USER PROCEDURE `p`()
+CREATE ALGORITHM=UNDEFINED DEFINER=CURRENT_USER SQL SECURITY DEFINER VIEW `v` AS select 1 AS `a`;
+/*!50106 CREATE*/ /*!50117 DEFINER=CURRENT_USER*/ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 DAY DO select 1 */ ;;
+CREATE DEFINER=CURRENT_USER FUNCTION `f`() RETURNS int
+CREATE DEFINER=CURRENT_USER FUNCTION g() RETURNS int
+CREATE DEFINER=CURRENT_USER FUNCTION h() RETURNS int
+CREATE DEFINER=CURRENT_USER FUNCTION i() RETURNS int
+CREATE DEFINER=CURRENT_USER FUNCTION j() RETURNS int
+CREATE DEFINER=CURRENT_USER FUNCTION k() RETURNS int
+CREATE DEFINER=CURRENT_USER FUNCTION l() RETURNS int
+CREATE DEFINER=CURRENT_USER() FUNCTION m() RETURNS int
+CREATE DEFINER=<seltsam>@<host> FUNCTION n() RETURNS int
+INSERT INTO `wp_posts` VALUES (1,'Text mit DEFINER=`root`@`localhost` im Inhalt'),(2,'CREATE DEFINER=`a`@`b` x');
+(3,'neue Zeile je Datensatz, DEFINER=`root`@`localhost`'),
+  `spalte` varchar(50) DEFAULT 'DEFINER=a@b',
+EOF
+    local unbekannt
+    unbekannt="$( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; sql_dump_definer_bereinigen "$dir/ein.sql" || { echo "fehlgeschlagen"; exit 0; }; echo "$DEFINER_UNBEKANNT" )"
+    if ! diff "$dir/soll.sql" "$dir/ein.sql" > "$dir/diff.txt"; then
+        cat "$dir/diff.txt"
+        fail "DEFINER-Bereinigung liefert nicht das erwartete Ergebnis"
+        return 1
+    fi
+    [ "$unbekannt" = "1" ] || { fail "Unbekannte Schreibweisen: gemeldet '$unbekannt' statt 1"; return 1; }
+    [ -z "$(ls "$dir"/ein.sql.tmp.* 2>/dev/null)" ] || { fail "Temporäre Datei blieb liegen"; return 1; }
+
+    # Scheitert die Bearbeitung (hier: leere Datei), bleibt die Datei unangetastet und es wird ein Fehler gemeldet
+    : > "$dir/leer.sql"
+    local rc=0
+    ( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; sql_dump_definer_bereinigen "$dir/leer.sql" ) || rc=$?
+    [ "$rc" -eq 1 ] || { fail "Gescheiterte Bearbeitung meldet Exit-Code $rc statt 1"; return 1; }
+    [ -z "$(ls "$dir"/leer.sql.tmp.* 2>/dev/null)" ] || fail "Temporäre Datei blieb nach dem Fehler liegen"
+}
+
+t_nachbearbeitung_scheitert_ist_warnung() {
+    need_db || return $?
+    local dir
+    dir="$(new_workdir nachb)"
+    db_env_lines | write_env "$dir" "nachb"
+    cat > "$dir/nachbearbeitung_defekt.sh" <<'EOF'
+#!/bin/bash
+cd "$(dirname "$0")" || exit 1
+source ./backup_full_db_files_zip.sh --source-only >/dev/null 2>&1
+sql_dump_definer_bereinigen() { return 1; }
+overall_exitcode=0
+all_project_json_results=()
+run_backup_for_project "$PWD/.env.nachb" < /dev/null
+exit "$overall_exitcode"
+EOF
+    create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
+    local out rc=0
+    out="$(DEFAULT_SCOPE=db bash "$dir/nachbearbeitung_defekt.sh" 2>&1)" || rc=$?
+    [ "$rc" -eq 1 ] || { printf '%s\n' "$out" | tail -n 12; fail "Gescheiterte Nachbearbeitung -> Exit-Code $rc statt 1 (Warnung)"; return 1; }
+    [[ "$out" == *"Nachbearbeitung des Dumps ist fehlgeschlagen"* ]] || { fail "Die gescheiterte Nachbearbeitung wird nicht gemeldet"; return 1; }
+    [[ "$out" != *"erledigt."* ]] || { fail "Trotz Fehler steht 'erledigt.' in der Ausgabe"; return 1; }
+    local dump_zip
+    dump_zip="$(ls "$dir/nachb/nachb_"*"_${TEST_DB_NAME}.sql.zip" 2>/dev/null | tail -n 1)"
+    # Bewusst über eine Variable statt 'unzip -p | grep -q' (SIGPIPE unter pipefail)
+    local dump_ende=""
+    [ -n "$dump_zip" ] && dump_ende="$(unzip -p "$dump_zip" | tail -n 5)"
+    [[ "$dump_ende" == *"Dump completed"* ]] || fail "Der unbearbeitete Dump fehlt oder ist unvollständig"
+}
+
+t_events_ohne_recht() {
+    need_db || return $?
+    need_php || return $?
+    create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
+    arm_benutzer_anlegen "SELECT, LOCK TABLES, SHOW VIEW, TRIGGER" || { skip "Test-Datenbankbenutzer darf keine Benutzer anlegen"; return $?; }
+    local dir out rc
+    # mysqldump / mariadb-dump
+    local found_bin
+    found_bin="$( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; find_mysqldump_bin 2>/dev/null || true )"
+    if [ -n "$found_bin" ] && [ "$found_bin" != "php-fallback" ]; then
+        dir="$(new_workdir ev_dump)"
+        arm_env_lines | write_env "$dir" "evdump"
+        rc=0
+        out="$(run_script "$dir" --project=evdump --scope=db 2>&1)" || rc=$?
+        [ "$rc" -eq 0 ] || { printf '%s\n' "$out" | tail -n 12; fail "mysqldump ohne Recht EVENT -> Exit-Code $rc statt 0"; return 1; }
+        [[ "$out" == *"Die Datenbank wird ohne Events gesichert"* ]] || { fail "mysqldump: Hinweis auf fehlende Events fehlt"; return 1; }
+        local dump_text
+        dump_text="$(unzip -p "$dir"/evdump/evdump_*.sql.zip)"
+        [[ "$dump_text" == *"auftrag_neu"* ]] || { fail "mysqldump ohne Recht EVENT: Trigger fehlt im Dump"; return 1; }
+    fi
+    # PHP-Dumper
+    dir="$(new_workdir ev_php)"
+    { arm_env_lines; echo "MYSQLDUMP_BIN='php-fallback'"; } | write_env "$dir" "evphp"
+    rc=0
+    out="$(run_script "$dir" --project=evphp --scope=db 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || { printf '%s\n' "$out" | tail -n 12; cat "$dir"/log/*.log | tail -n 8; fail "PHP-Dumper ohne Recht EVENT -> Exit-Code $rc statt 0"; return 1; }
+    grep -q "Events sind mit diesem Datenbankbenutzer nicht lesbar" "$dir"/log/*.log || { fail "PHP-Dumper: Hinweis auf fehlende Events fehlt im Protokoll"; return 1; }
+    local php_dump_text
+    php_dump_text="$(unzip -p "$dir"/evphp/evphp_*.sql.zip)"
+    [[ "$php_dump_text" == *"auftrag_neu"* ]] || fail "PHP-Dumper ohne Recht EVENT: Trigger fehlt im Dump"
+}
+
+t_php_dump_unlesbare_routine_ist_warnung() {
+    need_db || return $?
+    need_php || return $?
+    create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
+    # EXECUTE lässt den Benutzer die Routinen sehen, aber nicht ihren Quelltext lesen
+    arm_benutzer_anlegen "SELECT, LOCK TABLES, SHOW VIEW, TRIGGER, EVENT, EXECUTE" || { skip "Test-Datenbankbenutzer darf keine Benutzer anlegen"; return $?; }
+    local dir out rc=0
+    dir="$(new_workdir php_warn)"
+    { arm_env_lines; echo "MYSQLDUMP_BIN='php-fallback'"; } | write_env "$dir" "phpwarn"
+    out="$(run_script "$dir" --project=phpwarn --scope=db 2>&1)" || rc=$?
+    [ "$rc" -eq 1 ] || { printf '%s\n' "$out" | tail -n 12; fail "Nicht lesbare Routine -> Exit-Code $rc statt 1 (Warnung)"; return 1; }
+    [[ "$out" == *"konnte nicht alle Routinen, Views, Trigger oder Events lesen"* ]] || { fail "Die Warnung zu fehlenden Objekten fehlt"; return 1; }
+    grep -q "PROCEDURE summe_auftraege konnte nicht gelesen werden" "$dir"/log/*.log || { fail "Die nicht lesbare Prozedur wird im Protokoll nicht benannt"; return 1; }
+    local dump
+    dump="$(unzip -p "$dir"/phpwarn/phpwarn_*.sql.zip)"
+    [[ "$dump" == *"Dump completed"* ]] || { fail "Der Dump ist trotz Warnung nicht abgeschlossen"; return 1; }
+    [[ "$dump" == *"CREATE TABLE \`wp_posts\`"* ]] || fail "Tabellen fehlen im Dump"
+}
+
+t_restore_mit_altem_client() {
+    need_db || return $?
+    local found_bin
+    found_bin="$( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; find_mysqldump_bin 2>/dev/null || true )"
+    [ -n "$found_bin" ] && [ "$found_bin" != "php-fallback" ] || { skip "weder mysqldump noch mariadb-dump gefunden"; return $?; }
+    local dir
+    dir="$(new_workdir alt_client)"
+    db_env_lines | write_env "$dir" "altclient"
+    create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
+    local before
+    before="$(db_fingerprint)"
+    run_script "$dir" --project=altclient --scope=db >/dev/null 2>&1 || { fail "Backup für den Test fehlgeschlagen"; return 1; }
+    local dump_zip
+    dump_zip="$(ls "$dir"/altclient/altclient_*.sql.zip | tail -n 1)"
+    # Für den Test braucht der Dump die Sandbox-Zeile. Schreibt das vorhandene Dump-Werkzeug sie nicht, wird sie ergänzt.
+    local dump_anfang
+    dump_anfang="$(unzip -p "$dump_zip" 2>/dev/null | head -n 1 || true)"
+    if [[ "$dump_anfang" != *"enable the sandbox mode"* ]]; then
+        ( cd / && unzip -q -o "$dump_zip" -d "$dir/umbau" ) || { fail "Dump ließ sich nicht entpacken"; return 1; }
+        local sql_pfad
+        sql_pfad="$(find "$dir/umbau" -name '*.sql' -type f | head -n 1)"
+        { printf '%s\n' '/*M!999999\- enable the sandbox mode */ '; cat "$sql_pfad"; } > "$sql_pfad.neu" && mv "$sql_pfad.neu" "$sql_pfad"
+        rm -f "$dump_zip"
+        ( cd "$(dirname "$sql_pfad")" && zip -q "$dump_zip" "$(basename "$sql_pfad")" ) || { fail "Dump ließ sich nicht neu packen"; return 1; }
+    fi
+
+    # Nachgestellter alter Client: kennt --sandbox nicht und scheitert an der Sandbox-Zeile wie ein echter
+    mkdir -p "$dir/altbin"
+    cat > "$dir/altbin/mysql" <<EOF
+#!/bin/bash
+echo "\$*" >> "$dir/altbin/aufrufe.txt"
+for arg in "\$@"; do
+    if [ "\$arg" = "--sandbox" ]; then echo "mysql: unknown option '--sandbox'" >&2; exit 2; fi
+done
+for arg in "\$@"; do
+    if [ "\$arg" = "--help" ]; then exec "$MYSQL_CLIENT" "\$@"; fi
+done
+eingabe="$dir/altbin/eingabe.\$\$"
+cat > "\$eingabe"
+if head -n 1 "\$eingabe" | grep -q 'enable the sandbox mode'; then
+    echo "ERROR at line 1: Unknown command '\\-'." >&2
+    rm -f "\$eingabe"
+    exit 1
+fi
+"$MYSQL_CLIENT" "\$@" < "\$eingabe"
+rc=\$?
+rm -f "\$eingabe"
+exit \$rc
+EOF
+    chmod +x "$dir/altbin/mysql"
+
+    wipe_test_database || { fail "Testdatenbank konnte nicht geleert werden"; return 1; }
+    local rout rrc=0
+    rout="$( cd "$dir" && printf '1\nja\n' | PATH="$dir/altbin:$PATH" bash ./backup_full_db_files_zip.sh --restore --project=altclient 2>&1 )" || rrc=$?
+    [ "$rrc" -eq 0 ] || { printf '%s\n' "$rout" | tail -n 12; fail "Restore mit altem Client endete mit Exit-Code $rrc"; return 1; }
+    [[ "$rout" == *"Sandbox-Zeile am Anfang des Dumps wird beim Einspielen übersprungen"* ]] || { fail "Hinweis auf die übersprungene Sandbox-Zeile fehlt"; return 1; }
+    grep -q -- "--binary-mode" "$dir/altbin/aufrufe.txt" || { fail "Der alte Client wurde ohne --binary-mode aufgerufen"; return 1; }
+    local after
+    after="$(db_fingerprint)"
+    [ "$before" = "$after" ] || { fail "Mit altem Client wiederhergestellte Datenbank weicht vom Original ab"; return 1; }
 }
 
 t_db_fehler_falsches_passwort() {
@@ -1814,6 +2078,11 @@ run_test "Roundtrip mit mysqldump/mariadb-dump" t_roundtrip_mysqldump
 run_test "Roundtrip mit PHP-Dumper (mysqli)" t_roundtrip_php_mysqli
 run_test "Roundtrip mit PHP-Dumper (PDO)" t_roundtrip_php_pdo
 run_test "Roundtrip: automatischer PHP-Fallback ohne mysqldump (Cron)" t_roundtrip_automatischer_php_fallback
+run_test "DEFINER-Bereinigung: alle Schreibweisen, Daten bleiben unberührt" t_definer_schreibweisen
+run_test "Gescheiterte Nachbearbeitung: Warnung, Dump bleibt vollständig" t_nachbearbeitung_scheitert_ist_warnung
+run_test "Ohne Recht EVENT: Backup läuft, Hinweis statt Abbruch" t_events_ohne_recht
+run_test "PHP-Dumper: nicht lesbare Routine ist eine Warnung" t_php_dump_unlesbare_routine_ist_warnung
+run_test "Restore mit Client ohne Sandbox-Modus (MySQL, ältere MariaDB)" t_restore_mit_altem_client
 run_test "DB-Host mit Port und mit Socket" t_db_host_mit_port_und_socket
 run_test "Falsches DB-Passwort: Exit-Code 2, keine Reste" t_db_fehler_falsches_passwort
 run_test "Zwei Datenbanken in einem Satz" t_zwei_datenbanken

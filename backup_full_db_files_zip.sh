@@ -28,7 +28,7 @@ before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
 # (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='2.4.1'
+SCRIPT_VERSION='2.5.0'
 
 ###
 # BackupScript zum Backup von Websites
@@ -3590,8 +3590,39 @@ function run_restore_for_project() {
         [ -n "$temp_extract_dir" ] && rm -rf "$temp_extract_dir"
         return 1
     fi
-    MYSQL_PWD="$restore_db_password" "$mysql_client_bin" "${DB_CONN_ARGS[@]}" -u"$restore_db_user" "$restore_db_name" < "$sql_file_to_import"
-    local restore_result=$?
+    # Neuere mariadb-dump-Versionen beginnen den Dump mit einer Sandbox-Zeile ("/*M!999999\- enable the sandbox mode */").
+    # Sie verhindert, dass ein manipulierter Dump beim Einspielen Befehle auf diesem Rechner ausführt.
+    # Clients, die sie nicht kennen (MySQL, ältere MariaDB), brechen daran mit "Unknown command '\-'" ab.
+    local import_opts=()
+    local sandbox_zeile_entfernen="false"
+    if "$mysql_client_bin" --no-defaults --sandbox --help >/dev/null 2>&1; then
+        # Der Client kennt den Sandbox-Modus: immer einschalten, auch für Dumps ohne diese Zeile
+        import_opts+=("--sandbox")
+    else
+        local erste_zeile=""
+        IFS= read -r erste_zeile < "$sql_file_to_import" || true
+        case "$erste_zeile" in
+            '/*M!999999\- enable the sandbox mode */'*|'/*!999999\- enable the sandbox mode */'*)
+                sandbox_zeile_entfernen="true"
+                echo "Hinweis: Dieser Client kennt den Sandbox-Modus von MariaDB nicht. Die Sandbox-Zeile am Anfang des Dumps wird beim Einspielen übersprungen."
+                ;;
+        esac
+        # Ersatzschutz: --binary-mode schaltet beim Einspielen aus einer Datei die Client-Befehle im Dump ab (außer DELIMITER)
+        local client_hilfe=""
+        client_hilfe="$("$mysql_client_bin" --no-defaults --help 2>/dev/null || true)"
+        if [[ "$client_hilfe" == *"--binary-mode"* ]]; then
+            import_opts+=("--binary-mode")
+        fi
+    fi
+
+    local restore_result=0
+    if [ "$sandbox_zeile_entfernen" = "true" ]; then
+        tail -n +2 "$sql_file_to_import" | MYSQL_PWD="$restore_db_password" "$mysql_client_bin" "${import_opts[@]}" "${DB_CONN_ARGS[@]}" -u"$restore_db_user" "$restore_db_name"
+        restore_result=$?
+    else
+        MYSQL_PWD="$restore_db_password" "$mysql_client_bin" "${import_opts[@]}" "${DB_CONN_ARGS[@]}" -u"$restore_db_user" "$restore_db_name" < "$sql_file_to_import"
+        restore_result=$?
+    fi
 
     [ -n "$temp_extract_dir" ] && rm -rf "$temp_extract_dir"
 
@@ -4823,16 +4854,17 @@ function backup_db_via_php() {
                 $dataRes->free();
             }
 
-            foreach ($views as $vw) {
-                $qVw = "`" . str_replace("`", "``", $vw) . "`";
-                $cr = $mysqli->query("SHOW CREATE VIEW $qVw");
-                if ($cr && ($crRow = $cr->fetch_row())) {
-                    fwrite($fh, "DROP VIEW IF EXISTS $qVw;\n");
-                    fwrite($fh, $crRow[1] . ";\n\n");
-                }
-                if ($cr) $cr->free();
-            }
-            $mysqli->close();
+            // Einheitlicher Zugriff für den gemeinsamen Teil weiter unten (Routinen, Views, Trigger, Events)
+            $abfrage = function($sql) use ($mysqli) {
+                $r = $mysqli->query($sql);
+                if ($r === false) { return null; }
+                if ($r === true) { return []; }
+                $rows = [];
+                while ($row = $r->fetch_assoc()) { $rows[] = $row; }
+                $r->free();
+                return $rows;
+            };
+            $letzterFehler = function() use ($mysqli) { return (string)$mysqli->error; };
         } else {
             try {
                 $dsn = ($sock !== "")
@@ -4902,21 +4934,202 @@ function backup_db_via_php() {
                 fwrite($fh, "\n");
             }
 
-            foreach ($views as $vw) {
-                $qVw = "`" . str_replace("`", "``", $vw) . "`";
-                $crRow = $pdo->query("SHOW CREATE VIEW $qVw", PDO::FETCH_NUM)->fetch();
-                if ($crRow) {
-                    fwrite($fh, "DROP VIEW IF EXISTS $qVw;\n");
-                    fwrite($fh, $crRow[1] . ";\n\n");
+            $pdoFehler = "";
+            $abfrage = function($sql) use ($pdo, &$pdoFehler) {
+                try {
+                    $st = $pdo->query($sql);
+                    return $st->columnCount() > 0 ? $st->fetchAll(PDO::FETCH_ASSOC) : [];
+                } catch (Throwable $e) {
+                    $pdoFehler = $e->getMessage();
+                    return null;
                 }
+            };
+            $letzterFehler = function() use (&$pdoFehler) { return (string)$pdoFehler; };
+        }
+
+        // ------------------------------------------------------------------------------------------
+        // Routinen, Views, Trigger und Events (für beide Treiber gleich).
+        // Reihenfolge: Tabellen und Daten stehen schon im Dump. Danach Prozeduren/Funktionen, dann Views,
+        // dann Trigger (erst nach den Daten, sonst würden sie beim Einspielen der INSERTs auslösen), dann Events.
+        // Ein Objekt, das sich nicht lesen lässt, fehlt im Backup: Das wird gemeldet und führt zu Exit-Code 3
+        // (das Hauptskript wertet den Lauf dann als Warnung).
+        // ------------------------------------------------------------------------------------------
+        $warnungen = 0;
+        $warn = function($text) use (&$warnungen) {
+            $warnungen++;
+            fwrite(STDERR, "PHP-Dumper WARNUNG: $text\n");
+        };
+        $qn = function($name) { return "`" . str_replace("`", "``", (string)$name) . "`"; };
+        $lit = function($val) { return "\x27" . str_replace(["\\", "\x27"], ["\\\\", "\x27\x27"], (string)$val) . "\x27"; };
+        $istName = function($val) { return is_string($val) && preg_match("/^[A-Za-z0-9_]+$/", $val) === 1; };
+
+        // Schreibt eine CREATE-Anweisung mit den Sitzungseinstellungen, unter denen das Objekt angelegt wurde.
+        // Der Rumpf enthält Semikolons, deshalb ein eigenes Trennzeichen, das im Text nicht vorkommt.
+        $block = function($createSql, $zeile, $mitZeitzone) use ($fh, $lit, $istName) {
+            $delim = ";;";
+            foreach ([";;", "//", "\$\$", "@@ENDE@@"] as $kandidat) {
+                if (strpos($createSql, $kandidat) === false) { $delim = $kandidat; break; }
             }
+            $zone = $mitZeitzone ? (string)($zeile["time_zone"] ?? "") : "";
+            fwrite($fh, "SET @alt_sql_mode=@@sql_mode, @alt_cs_client=@@character_set_client, @alt_cs_results=@@character_set_results, @alt_col_conn=@@collation_connection" . ($zone !== "" ? ", @alt_time_zone=@@time_zone" : "") . ";\n");
+            fwrite($fh, "SET sql_mode=" . $lit($zeile["sql_mode"] ?? "") . ";\n");
+            if ($istName($zeile["character_set_client"] ?? null)) {
+                fwrite($fh, "SET character_set_client=" . $zeile["character_set_client"] . ", character_set_results=" . $zeile["character_set_client"] . ";\n");
+            }
+            if ($istName($zeile["collation_connection"] ?? null)) {
+                fwrite($fh, "SET collation_connection=" . $zeile["collation_connection"] . ";\n");
+            }
+            if ($zone !== "") {
+                fwrite($fh, "SET time_zone=" . $lit($zone) . ";\n");
+            }
+            fwrite($fh, "DELIMITER $delim\n" . $createSql . " $delim\nDELIMITER ;\n");
+            fwrite($fh, "SET sql_mode=@alt_sql_mode, character_set_client=@alt_cs_client, character_set_results=@alt_cs_results, collation_connection=@alt_col_conn" . ($zone !== "" ? ", time_zone=@alt_time_zone" : "") . ";\n\n");
+        };
+
+        // Prozeduren und Funktionen
+        foreach (["PROCEDURE" => "Create Procedure", "FUNCTION" => "Create Function"] as $art => $spalte) {
+            $liste = $abfrage("SHOW $art STATUS WHERE Db = " . $lit($db));
+            if ($liste === null) {
+                $warn("Liste der Routinen ($art) nicht lesbar: " . $letzterFehler());
+                continue;
+            }
+            foreach ($liste as $z) {
+                $name = (string)$z["Name"];
+                $cr = $abfrage("SHOW CREATE $art " . $qn($name));
+                $text = ($cr !== null && isset($cr[0][$spalte])) ? (string)$cr[0][$spalte] : "";
+                if ($text === "") {
+                    $warn("$art $name konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
+                    continue;
+                }
+                fwrite($fh, "DROP $art IF EXISTS " . $qn($name) . ";\n");
+                $block($text, $cr[0], false);
+            }
+        }
+
+        // Views. Eine View kann auf einer anderen aufbauen, und der Name sagt nichts über die Reihenfolge.
+        // Deshalb zuerst für jede View einen Platzhalter mit denselben Spaltennamen anlegen und danach
+        // jeden Platzhalter durch die echte View ersetzen (so macht es auch mysqldump).
+        $viewTexte = [];
+        foreach ($views as $vw) {
+            $cr = $abfrage("SHOW CREATE VIEW " . $qn($vw));
+            $text = ($cr !== null && isset($cr[0]["Create View"])) ? (string)$cr[0]["Create View"] : "";
+            if ($text === "") {
+                $warn("View $vw konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
+                continue;
+            }
+            $spalten = [];
+            $sp = $abfrage("SHOW COLUMNS FROM " . $qn($vw));
+            if (is_array($sp)) {
+                foreach ($sp as $spZeile) { $spalten[] = "1 AS " . $qn($spZeile["Field"]); }
+            }
+            $viewTexte[$vw] = [$text, $spalten];
+        }
+        foreach ($viewTexte as $vw => $teile) {
+            fwrite($fh, "DROP VIEW IF EXISTS " . $qn($vw) . ";\n");
+            if ($teile[1]) {
+                fwrite($fh, "CREATE VIEW " . $qn($vw) . " AS SELECT " . implode(", ", $teile[1]) . ";\n");
+            }
+        }
+        if ($viewTexte) { fwrite($fh, "\n"); }
+        foreach ($viewTexte as $vw => $teile) {
+            fwrite($fh, "DROP VIEW IF EXISTS " . $qn($vw) . ";\n");
+            fwrite($fh, $teile[0] . ";\n\n");
+        }
+
+        // Trigger, je Tabelle in der Reihenfolge, in der sie auslösen
+        $liste = $abfrage("SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = " . $lit($db) . " ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER, TRIGGER_NAME");
+        if ($liste === null) {
+            // Ältere Server kennen ACTION_ORDER nicht
+            $liste = $abfrage("SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = " . $lit($db) . " ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME");
+        }
+        if ($liste === null) {
+            $warn("Liste der Trigger nicht lesbar: " . $letzterFehler());
+            $liste = [];
+        }
+        foreach ($liste as $z) {
+            $name = (string)$z["n"];
+            $cr = $abfrage("SHOW CREATE TRIGGER " . $qn($name));
+            $text = ($cr !== null && isset($cr[0]["SQL Original Statement"])) ? (string)$cr[0]["SQL Original Statement"] : "";
+            if ($text === "") {
+                $warn("Trigger $name konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
+                continue;
+            }
+            fwrite($fh, "DROP TRIGGER IF EXISTS " . $qn($name) . ";\n");
+            $block($text, $cr[0], false);
+        }
+
+        // Events. Ohne das Recht EVENT lässt sich nicht einmal feststellen, ob es welche gibt:
+        // Das ist ein Hinweis, keine Warnung (mysqldump verhält sich ohne das Recht genauso).
+        $liste = $abfrage("SHOW EVENTS WHERE Db = " . $lit($db));
+        if ($liste === null) {
+            fwrite(STDERR, "PHP-Dumper Hinweis: Events sind mit diesem Datenbankbenutzer nicht lesbar (Recht EVENT fehlt) und werden nicht gesichert.\n");
+            $liste = [];
+        }
+        foreach ($liste as $z) {
+            $name = (string)$z["Name"];
+            $cr = $abfrage("SHOW CREATE EVENT " . $qn($name));
+            $text = ($cr !== null && isset($cr[0]["Create Event"])) ? (string)$cr[0]["Create Event"] : "";
+            if ($text === "") {
+                $warn("Event $name konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
+                continue;
+            }
+            fwrite($fh, "DROP EVENT IF EXISTS " . $qn($name) . ";\n");
+            $block($text, $cr[0], true);
         }
 
         fwrite($fh, "SET FOREIGN_KEY_CHECKS=1;\n");
         fwrite($fh, "-- Dump completed on " . date("Y-m-d H:i:s") . "\n");
         fclose($fh);
-        exit(0);
+        exit($warnungen > 0 ? 3 : 0);
     ' 2>> "$log_target"
+    local php_dump_rc=$?
+    # Exit-Code 3: Der Dump ist geschrieben, aber mindestens ein Objekt (Routine, View, Trigger, Event) fehlt darin.
+    if [ "$php_dump_rc" -eq 3 ]; then
+        PHP_DUMP_UNVOLLSTAENDIG="true"
+        return 0
+    fi
+    return "$php_dump_rc"
+}
+
+# Ersetzt in einem SQL-Dump feste Besitzer (DEFINER=benutzer@host) durch DEFINER=CURRENT_USER, damit sich der Dump
+# auch auf einem Server einspielen lässt, auf dem es den ursprünglichen Datenbankbenutzer nicht gibt.
+# Angefasst werden nur Strukturzeilen (CREATE ... bzw. versionierte Kommentare /*!50013 DEFINER=... */). Datenzeilen
+# bleiben unverändert, damit Inhalte, die zufällig 'DEFINER=...@...' enthalten, nicht verfälscht werden
+# (neuere mariadb-dump-Versionen schreiben jede Datenzeile in eine eigene Zeile, die mit '(' beginnt).
+# Erkannte Schreibweisen für Benutzer und Host, beliebig gemischt: `name`, 'name', "name" und ohne Anführungszeichen.
+# Andere Schreibweisen bleiben unverändert; ihre Anzahl steht danach in DEFINER_UNBEKANNT.
+# Bei einem Fehler (z. B. Platte voll) bleibt die Datei unangetastet.
+#   $1: sql_file
+# Rückgabe: 0 = bereinigt, 1 = fehlgeschlagen (Datei unverändert)
+function sql_dump_definer_bereinigen() {
+    local sql_file="$1"
+    local temp_sql="$sql_file.tmp.$$"
+    local teile=('`[^`]*`' "'[^']*'" '"[^"]*"' '[A-Za-z0-9_.%:-]\{1,\}')
+    local sed_args=()
+    local benutzer host muster
+    for benutzer in "${teile[@]}"; do
+        for host in "${teile[@]}"; do
+            muster='DEFINER[ ]*=[ ]*'"$benutzer"'[ ]*@[ ]*'"$host"
+            sed_args+=(-e '/^\/\*![0-9]/s/'"$muster"'/DEFINER=CURRENT_USER/g' -e '/^CREATE /s/'"$muster"'/DEFINER=CURRENT_USER/g')
+        done
+    done
+    DEFINER_UNBEKANNT=0
+
+    # LC_ALL=C verhindert Abbrüche bei Binärdaten (BSD sed)
+    if ! LC_ALL=C sed "${sed_args[@]}" "$sql_file" > "$temp_sql" 2>/dev/null || [ ! -s "$temp_sql" ]; then
+        rm -f "$temp_sql"
+        return 1
+    fi
+    if ! mv "$temp_sql" "$sql_file"; then
+        rm -f "$temp_sql"
+        return 1
+    fi
+
+    # Strukturzeilen, in denen nach der Bereinigung noch ein fester Besitzer steht
+    local rest
+    rest="$(LC_ALL=C sed -n -e '/^\/\*![0-9]/b pruefen' -e '/^CREATE /b pruefen' -e 'd' -e ':pruefen' -e 's/DEFINER=CURRENT_USER//g' -e '/DEFINER[ ]*=/p' "$sql_file" 2>/dev/null | wc -l | tr -d ' ')"
+    DEFINER_UNBEKANNT="${rest:-0}"
+    return 0
 }
 
 ## Funktionen
@@ -4937,6 +5150,7 @@ function backup_db() {
     local sql_file="$db_dateiname$db_dateiendung"
 
     created_db_dump_file=""
+    PHP_DUMP_UNVOLLSTAENDIG="false"
 
     # Datenbanken sichern
     if [ "$db_name" != "" ]
@@ -4967,6 +5181,9 @@ function backup_db() {
                 "--max_allowed_packet=512M"
                 "--default-character-set=utf8mb4"
             )
+            # Events gehören zum Backup. Fehlt dem Datenbankbenutzer das Recht EVENT, bricht der Dump damit ab;
+            # dann wird er unten ohne Events wiederholt.
+            local mysqldump_events=("--events")
 
             # Optionale Flags prüfen (MySQL 8 / Cloud DB Kompatibilität)
             local mysqldump_help
@@ -4978,12 +5195,27 @@ function backup_db() {
                 mysqldump_opts+=("--set-gtid-purged=OFF")
             fi
 
+            local dump_err_file="$sql_file.err.$$"
             MYSQL_PWD="$db_password" "$dump_bin" \
                 "${mysqldump_opts[@]}" \
+                "${mysqldump_events[@]}" \
                 "${db_conn_args[@]}" \
                 -u"$db_user" \
-                "$db_name" > "$sql_file" 2>> "$log_file_name"
+                "$db_name" > "$sql_file" 2> "$dump_err_file"
             dump_status=$?
+            local dump_err_text=""
+            dump_err_text="$(cat "$dump_err_file" 2>/dev/null)"
+            if [ "$dump_status" -ne 0 ] && [[ "$dump_err_text" == *[Ss]how\ [Ee]vents* ]]; then
+                echo "  Hinweis: Events sind mit diesem Datenbankbenutzer nicht lesbar (Recht EVENT fehlt). Die Datenbank wird ohne Events gesichert." | tee -a "$log_file_name"
+                MYSQL_PWD="$db_password" "$dump_bin" \
+                    "${mysqldump_opts[@]}" \
+                    "${db_conn_args[@]}" \
+                    -u"$db_user" \
+                    "$db_name" > "$sql_file" 2> "$dump_err_file"
+                dump_status=$?
+            fi
+            cat "$dump_err_file" >> "$log_file_name" 2>/dev/null
+            rm -f "$dump_err_file"
         fi
 
         # Diagnose & interaktive/automatische Behebung bei Exit-Code 127 (mysqldump nicht gefunden)
@@ -5063,16 +5295,23 @@ function backup_db() {
         echo "Datenbankdump erfolgreich erstellt: $sql_file" | tee -a "$log_file_name"
         echo
 
+        if [ "$PHP_DUMP_UNVOLLSTAENDIG" = "true" ]; then
+            echo "Warnung: Der PHP-Datenbank-Dumper konnte nicht alle Routinen, Views, Trigger oder Events lesen (siehe Meldungen oben im Protokoll)." | tee -a "$log_file_name" >&2
+            echo "  Tabellen und Daten sind gesichert, die genannten Objekte fehlen im Backup." | tee -a "$log_file_name" >&2
+            return_value=1
+        fi
+
         echo "Nachbearbeiten der Sicherung von $sql_file ..." | tee -a "$log_file_name"
-        # DEFINER bereinigen (portabel via temporärer Datei)
-        local temp_sql="$sql_file.tmp.$$"
-        # Nur Strukturzeilen anfassen (CREATE ... bzw. versionierte Kommentare /*!50013 DEFINER=... */). Datenzeilen
-        # bleiben unverändert, damit Inhalte, die zufällig 'DEFINER=...@...' enthalten, nicht verfälscht werden
-        # (neuere mariadb-dump-Versionen schreiben jede Datenzeile in eine eigene Zeile, die mit '(' beginnt).
-        # LC_ALL=C verhindert Abbrüche bei Binärdaten (BSD sed).
-        LC_ALL=C sed -e '/^\/\*![0-9]/s/DEFINER=[^ *]*@[^ *]*/DEFINER=CURRENT_USER/g' -e '/^CREATE /s/DEFINER=[^ *]*@[^ *]*/DEFINER=CURRENT_USER/g' "$sql_file" > "$temp_sql" && [ -s "$temp_sql" ] && mv "$temp_sql" "$sql_file"
-        rm -f "$temp_sql"
-        echo "erledigt." | tee -a "$log_file_name"
+        if sql_dump_definer_bereinigen "$sql_file"; then
+            if [ "${DEFINER_UNBEKANNT:-0}" -gt 0 ]; then
+                echo "  Hinweis: $DEFINER_UNBEKANNT Besitzer-Angabe(n) (DEFINER) in unbekannter Schreibweise bleiben unverändert." | tee -a "$log_file_name"
+            fi
+            echo "erledigt." | tee -a "$log_file_name"
+        else
+            echo "Warnung: Die Nachbearbeitung des Dumps ist fehlgeschlagen (Speicherplatz?). Der Dump bleibt unverändert und vollständig." | tee -a "$log_file_name" >&2
+            echo "  Beim Einspielen auf einem anderen Server können feste Besitzer (DEFINER) von Views, Triggern oder Routinen stören." | tee -a "$log_file_name" >&2
+            return_value=1
+        fi
         echo | tee -a "$log_file_name"
 
         created_db_dump_file="$sql_file"

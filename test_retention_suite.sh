@@ -715,10 +715,25 @@ apply_local "$T20_DIR" "proj20"
     RAW_FILES=("proj20_2026-01-02_03-00-00_maindb.sql.zip" "proj20_2026-01-02_03-00-00_files.zip" "proj20_2026-01-01_03-00-00_maindb.sql.zip" "proj20_2026-01-01_03-00-00_files.zip")
     RAW_SIZES=("0" "500" "?" "?")
     group_backup_sets "proj20" "true" "maindb"
-    [ "${SET_IS_COMPLETE[0]}" = "0" ] || { echo "FAILED: Satz mit leerem Dump gilt als vollständig!"; exit 1; }
-    [[ "${SET_SCOPE_DESC[0]}" == *"leer:"* ]] || { echo "FAILED: Grund 'leer' fehlt: ${SET_SCOPE_DESC[0]}"; exit 1; }
+    # Leerer Dump neben brauchbarem Datei-Archiv: Der Satz zählt als Datei-Satz, das Archiv behält seinen Schutz
+    [ "${SET_IS_COMPLETE[0]}" = "1" ] && [ "${SET_HAS_FILES[0]}" = "1" ] && [ "${SET_HAS_DBS[0]}" = "0" ] || { echo "FAILED: Satz mit leerem Dump und gutem Datei-Archiv falsch eingestuft: ${SET_IS_COMPLETE[0]}/${SET_HAS_DBS[0]}/${SET_HAS_FILES[0]}"; exit 1; }
+    [[ "${SET_SCOPE_DESC[0]}" == *"leere Datei"* ]] || { echo "FAILED: Hinweis auf die leere Datei fehlt: ${SET_SCOPE_DESC[0]}"; exit 1; }
     [ "${SET_IS_COMPLETE[1]}" = "1" ] || { echo "FAILED: Satz mit unbekannter Größe (Zielserver) gilt als unvollständig!"; exit 1; }
+    RAW_FILES=("proj20_2026-01-03_03-00-00_maindb.sql.zip" "proj20_2026-01-03_03-00-00_files.zip")
+    RAW_SIZES=("0" "0")
+    group_backup_sets "proj20" "true" "maindb"
+    [ "${SET_IS_COMPLETE[0]}" = "0" ] || { echo "FAILED: Satz aus lauter leeren Dateien gilt als vollständig!"; exit 1; }
 ) || exit 1
+# Leerer Dump neben gutem Datei-Archiv, beides alt: Das Datei-Archiv ist das einzige und bleibt
+T20B_DIR="$TEST_TMP/t20b_project"
+mkdir -p "$T20B_DIR/proj20b" "$T20B_DIR/log" "$T20B_DIR/status"
+staffel_env "$T20B_DIR" "proj20b" "RETENTION_MODE='tage'" "KEEP_DAILY_DAYS=14" "KEEP_MIN_SETS=1"
+: > "$T20B_DIR/proj20b/proj20b_$(ts_days_ago 30)_maindb.sql.zip"
+inhalt "$T20B_DIR/proj20b/proj20b_$(ts_days_ago 30)_files.zip"
+inhalt "$T20B_DIR/proj20b/proj20b_$(ts_days_ago 1)_maindb.sql.zip"
+apply_local "$T20B_DIR" "proj20b"
+[ -f "$T20B_DIR/proj20b/proj20b_$(ts_days_ago 30)_files.zip" ] || { echo "FAILED: Das einzige Datei-Archiv wurde gelöscht, weil neben ihm ein leerer Dump lag!"; exit 1; }
+[ -f "$T20B_DIR/proj20b/proj20b_$(ts_days_ago 1)_maindb.sql.zip" ] || { echo "FAILED: Der neue Dump wurde gelöscht!"; exit 1; }
 echo "OK"
 
 # -------------------------------------------------------------
@@ -753,6 +768,7 @@ vorher="$(cat "$T22_DIR/.env.kaputt")"
 ) || exit 1
 [ "$vorher" = "$(cat "$T22_DIR/.env.kaputt")" ] || { echo "FAILED: Fehlerhafte Projektdatei wurde verändert!"; exit 1; }
 ls "$T22_DIR"/.env.kaputt.tmp.* >/dev/null 2>&1 && { echo "FAILED: Temporäre Datei blieb liegen!"; exit 1; }
+[ ! -e "$T22_DIR/.env.kaputt.bak" ] || { echo "FAILED: Von der fehlerhaften Projektdatei wurde eine Sicherungskopie angelegt (überschriebe die letzte brauchbare)!"; exit 1; }
 printf "PROJECT_NAME='p22'\nPROJEKT_BASIS_DATEINAME='p22'\nRETENTION_MODE='tage'\nKEEP_DAILY_DAYS=14\nDB_COUNT='1'\nDB_1_NAME='maindb'\n" > "$T22_DIR/.env.gut"
 (
     cd "$T22_DIR"

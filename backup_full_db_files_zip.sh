@@ -908,14 +908,18 @@ function group_backup_sets() {
             done
         fi
 
-        # Eine Datei mit 0 Bytes ist kein Backup. Der Satz gilt als unvollständig, damit er weder als
-        # Mindestbestand zählt noch eine Woche oder einen Monat "abdeckt".
+        # Eine Datei mit 0 Bytes ist kein Backup und wird behandelt, als gäbe es sie nicht. Was im selben Satz
+        # brauchbar ist (z. B. das Datei-Archiv neben einem leeren Dump), behält seinen Schutz. Bleibt gar nichts
+        # Brauchbares übrig, gilt der Satz als unvollständig: Er zählt dann weder zum Mindestbestand noch
+        # "deckt" er eine Woche oder einen Monat ab.
         if [ "${#set_empty[@]}" -gt 0 ]; then
-            is_complete=0
             local e_f
             for e_f in "${set_empty[@]}"; do
                 missing_items+=("leer:$e_f")
             done
+            if [ "${#set_dbs[@]}" -eq 0 ] && [ "$set_has_files" -ne 1 ]; then
+                is_complete=0
+            fi
         fi
 
         local scope_desc=""
@@ -931,6 +935,8 @@ function group_backup_sets() {
 
         if [ "$is_complete" -ne 1 ] && [ "${#missing_items[@]}" -gt 0 ]; then
             scope_desc="unvollständig: fehlt ${missing_items[*]}"
+        elif [ "${#set_empty[@]}" -gt 0 ]; then
+            scope_desc="$scope_desc (ohne ${#set_empty[@]} leere Datei(en))"
         fi
 
         SET_TIMESTAMPS+=("$current_ts")
@@ -4262,16 +4268,17 @@ function convert_project_env_to_staffel() {
 
     # Hinweis: .bak-Dateien werden von refresh_env_files/is_project_env_file ausdrücklich NICHT als Projekt behandelt
     # Jeder Schritt wird geprüft. Scheitert einer, bleibt die Projektdatei, wie sie war.
+    # Erst prüfen, dann sichern: Eine schon beschädigte Projektdatei soll die letzte brauchbare Kopie nicht überschreiben.
+    if [ ! -r "$env_f" ] || ! bash -n "$env_f" 2>/dev/null; then
+        echo "FEHLER: Die Projektdatei '$env_f' ist nicht lesbar oder enthält einen Syntaxfehler. Sie bleibt unverändert." >&2
+        return 1
+    fi
     local bak_f="${env_f}.bak"
     if ! cp -p "$env_f" "$bak_f"; then
         echo "FEHLER: Sicherungskopie '$bak_f' konnte nicht angelegt werden. Die Projektdatei bleibt unverändert." >&2
         return 1
     fi
     chmod 600 "$bak_f" 2>/dev/null || true
-    if [ ! -r "$env_f" ] || ! bash -n "$env_f" 2>/dev/null; then
-        echo "FEHLER: Die Projektdatei '$env_f' ist nicht lesbar oder enthält einen Syntaxfehler. Sie bleibt unverändert." >&2
-        return 1
-    fi
 
     local PROJEKT_BASIS_DATEINAME=""
     local RETENTION_MODE=""
@@ -5571,6 +5578,12 @@ function build_self_exclude_patterns() {
             # Die Projektdatei selbst enthält Zugangsdaten und gehört nicht ins Archiv der Website
             SELF_EXCLUDE_PATTERNS+=("${anchor}/$(basename "$env_f")")
         done
+        # ... und ihre Kopien (.bak aus der Umstellung auf Staffel, .tmp.* aus abgebrochenen Schreibvorgängen)
+        local kopie_f
+        for kopie_f in "$basename"/.env.*.bak "$basename"/.env.*.tmp.*; do
+            [ -f "$kopie_f" ] || continue
+            SELF_EXCLUDE_PATTERNS+=("${anchor}/$(basename "$kopie_f")")
+        done
         # Ebenso die Update-Konfigurationen und die Screenshot-Konfiguration (Zugangsdaten, Tokens)
         local cfg_f
         for cfg_f in "$basename"/.update.* "$basename"/.gotenberg*; do
@@ -5622,8 +5635,9 @@ function run_backup_for_project() {
         [ "${overall_exitcode:-0}" -lt 2 ] && overall_exitcode=2
         return 2
     fi
+    local env_source_rc=0
     # shellcheck source=/dev/null
-    source "$project_env_file"
+    source "$project_env_file" || env_source_rc=$?
 
     for retention_var in KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS KEEP_MIN_SETS; do
         retention_value="${!retention_var:-}"
@@ -5776,6 +5790,15 @@ function run_backup_for_project() {
         fi
     fi
 
+    # Endete das Laden der Projektdatei mit einem Fehler (z. B. ein gescheiterter Befehl in der letzten Zeile),
+    # kann die Konfiguration unvollständig sein. Das Backup läuft, aber der Lauf gilt nicht als fehlerfrei.
+    if [ "$env_source_rc" -ne 0 ]; then
+        echo "Warnung: Das Laden der Projektdatei '$project_env_file' endete mit Rückgabewert $env_source_rc. Bitte die Datei prüfen." | tee -a "$log_file_name" >&2
+        project_warnings+=("Projektdatei endete beim Laden mit Rückgabewert $env_source_rc")
+        [ "$project_exitcode" -lt 1 ] && project_exitcode=1
+        [ "$project_status" == "ok" ] && project_status="warnung"
+    fi
+
     # Gibt es für den gewählten Umfang gar nichts zu sichern, ist das kein Erfolg: Ein Lauf, der nichts sichert,
     # darf nicht mit "ok" enden.
     local hat_db_quelle="false"
@@ -5890,6 +5913,9 @@ function run_backup_for_project() {
                 project_exitcode=2
             else
                 local zip_target="$dateien_dateiname$dateiendung_zip"
+                # Liegt unter diesem Namen schon eine Datei, stammt sie nicht aus diesem Lauf und wird nie angefasst.
+                local zip_vorher_da="false"
+                [ -e "$zip_target" ] && zip_vorher_da="true"
                 echo "ZIP-Datei von Dateien im Website-Verzeichnis ($source_files_dir) erstellen: $zip_target ..." | tee -a "$log_file_name"
                 local zip_files_status=0
 
@@ -5963,16 +5989,26 @@ function run_backup_for_project() {
                     project_status="fehler"
                     project_exitcode=2
                     # Ein halbes Archiv darf nicht wie ein Backup aussehen: weder für die Aufbewahrung noch für die Übertragung.
-                    if [ -f "$zip_target" ]; then
+                    if [ -f "$zip_target" ] && [ "$zip_vorher_da" != "true" ]; then
+                        local zip_rest="$zip_target"
                         if mark_backup_file_defect "$zip_target" "$log_file_name"; then
-                            created_files_paths+=("$MARKED_DEFECT_FILE")
+                            zip_rest="$MARKED_DEFECT_FILE"
+                        elif rm -f "$zip_target" 2>/dev/null && [ ! -e "$zip_target" ]; then
+                            # Ließ sich das halbe Archiv nicht umbenennen, wird es entfernt: Unter seinem normalen
+                            # Namen würde es später als Backup zählen.
+                            echo "  -> Unvollständiges Archiv entfernt: $(basename "$zip_target")" | tee -a "$log_file_name" >&2
+                            zip_rest=""
                         else
-                            created_files_paths+=("$zip_target")
+                            echo "FEHLER: Das unvollständige Archiv '$zip_target' ließ sich weder umbenennen noch entfernen. Bitte von Hand löschen, es ist kein Backup." | tee -a "$log_file_name" >&2
+                            project_errors+=("Unvollständiges Archiv liegt weiter unter normalem Namen: $(basename "$zip_target")")
                         fi
-                        created_files_types+=("files")
-                        created_files_dbnames+=("")
-                        created_files_bytes+=("$(get_file_size_bytes "${MARKED_DEFECT_FILE:-$zip_target}")")
-                        created_files_verified+=("false")
+                        if [ -n "$zip_rest" ]; then
+                            created_files_paths+=("$zip_rest")
+                            created_files_types+=("files")
+                            created_files_dbnames+=("")
+                            created_files_bytes+=("$(get_file_size_bytes "$zip_rest")")
+                            created_files_verified+=("false")
+                        fi
                     fi
                 fi
                 echo | tee -a "$log_file_name"
@@ -6298,7 +6334,8 @@ EOF
         chmod 600 "$status_file" 2>/dev/null || true
     else
         rm -f "$status_tmp" 2>/dev/null
-        echo "Warnung: Statusdatei '$status_file' konnte nicht geschrieben werden." | tee -a "$log_file_name" >&2
+        echo "Warnung: Statusdatei '$status_file' konnte nicht geschrieben werden. Dort steht weiter der Stand des vorigen Laufs." | tee -a "$log_file_name" >&2
+        [ "$project_exitcode" -lt 1 ] && project_exitcode=1
     fi
 
     all_project_json_results+=("$current_project_json")

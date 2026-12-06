@@ -18,26 +18,32 @@ obwohl nichts oder nur ein Teil gesichert war, und Stellen, an denen Backups ver
   gescheiterten Schreiben mit Fehler ab; auch das abschließende Schreiben auf die Platte wird geprüft.
 - **zip-Fehler sind kein Backup.** Exit-Code 12 („nichts zu tun“) galt als Erfolg. Bei anderen Fehlern (zum Beispiel
   18: Dateien nicht lesbar) blieb das halbe Archiv unter seinem normalen Namen liegen und zählte für Aufbewahrung
-  und Übertragung als Backup. Jetzt ist beides ein Fehler, und ein halbes Archiv wird als `.defekt` markiert.
+  und Übertragung als Backup. Jetzt ist beides ein Fehler, und ein halbes Archiv wird als `.defekt` markiert; lässt
+  es sich nicht umbenennen, wird es entfernt. Eine Datei, die schon vor dem Lauf unter diesem Namen lag, wird nie
+  angefasst.
 - **Leere Dateien sind kein Backup.** Eine Backup-Datei mit 0 Bytes zählte als gültiger Satz und konnte den letzten
-  brauchbaren Satz aus dem Mindestbestand verdrängen. Ein Satz mit leerer Datei gilt jetzt als unvollständig. Ist
-  die Größe einer Datei auf dem Zielserver nicht lesbar, gilt sie als unbekannt, nicht als leer.
+  brauchbaren Satz aus dem Mindestbestand verdrängen. Eine leere Datei wird jetzt behandelt, als gäbe es sie nicht:
+  Was im selben Satz brauchbar ist, behält seinen Schutz; bleibt nichts Brauchbares, gilt der Satz als
+  unvollständig. Ist die Größe einer Datei auf dem Zielserver nicht lesbar, gilt sie als unbekannt, nicht als leer.
 - **Nichts zu sichern ist ein Fehler.** Ein Lauf, für dessen Umfang in der Projektdatei keine Quelle steht (Umfang
   `db` ohne Datenbank, `dateien` ohne Website-Ordner, `alles` ohne beides), endete mit Exit-Code 0 und Status „ok“.
   Jetzt Exit-Code 2 und Status „fehler“.
 - **Fehlerhafte Projektdatei:** Eine nicht lesbare `.env`-Datei oder eine mit Syntaxfehler führt nicht mehr zu einem
-  Lauf mit halber Konfiguration, sondern zu Exit-Code 2.
+  Lauf mit halber Konfiguration, sondern zu Exit-Code 2. Endet das Laden mit einem Fehler (gescheiterter Befehl in
+  der Datei), läuft das Backup, der Lauf endet aber mit einer Warnung.
 - **Zwei Übertragungsziele (rsync und SFTP):** Scheiterte rsync und gelang danach SFTP, galt die Übertragung als
   gelungen, und mit `DELETE_IF_TRANSMITTED` wurden die lokalen Backups gelöscht. Jetzt gilt die Übertragung nur als
   gelungen, wenn beide Ziele sie haben.
 - **Keine Bereinigung auf dem Zielserver nach gescheiterter Übertragung.** Bisher lief sie trotzdem und löschte dort
   alte Sätze, ohne dass ein neuer dazugekommen war.
 - **Statusdatei** wird erst vollständig in eine Nachbardatei geschrieben und dann umbenannt. Wer sie liest, sieht nie
-  eine halbe.
+  eine halbe. Lässt sie sich nicht schreiben, endet der Lauf mindestens mit einer Warnung.
 - **Umstellung auf Staffel** (`convert_project_env_to_staffel`) prüft jeden Schritt. Scheitert einer, bleibt die
-  Projektdatei, wie sie war; bisher konnte sie leer überschrieben werden.
+  Projektdatei, wie sie war; bisher konnte sie leer überschrieben werden. Die Sicherungskopie (`.bak`) wird erst
+  nach der Prüfung angelegt, damit eine beschädigte Datei die letzte brauchbare Kopie nicht überschreibt.
 - **Zugangsdaten nicht im Archiv:** Liegt der Skriptordner im Website-Ordner, werden jetzt auch die Projektdateien
-  (`.env.<projekt>`), die Update-Konfigurationen (`.update.*`) und `.gotenberg` vom Datei-Archiv ausgeschlossen.
+  (`.env.<projekt>`) samt ihrer Kopien (`.bak`, `.tmp.*`), die Update-Konfigurationen (`.update.*`) und
+  `.gotenberg` vom Datei-Archiv ausgeschlossen.
 - Test mit festem Datum (26.11.2026) in `test_retention_suite.sh`, der ab dem 16.12.2026 fehlgeschlagen wäre.
 
 ### Geändert
@@ -51,6 +57,11 @@ obwohl nichts oder nur ein Teil gesichert war, und Stellen, an denen Backups ver
   neuen Backup-Tests schlagen mit Version 2.5.1 fehl.
 
 ### Bekannt und offen
+- Aus dem Gegenlesen dieser Version: `zip` endet auch dann mit 0, wenn eine Datei während des Packens verschwindet
+  (auf einer laufenden Website normal); das wird nicht als Fehler gewertet. Eine Datei unbekannter Größe auf dem
+  Zielserver zählt wie bisher als vorhanden. Bricht ein Lauf vor dem Laden der Projektdatei ab, wird keine neue
+  Statusdatei geschrieben; dort steht dann der vorige Lauf. Ein PHP-Dump, dem einzelne Routinen fehlen, endet
+  weiter als Warnung und trägt die Schlusszeile.
 - Der PDO-Zweig des PHP-Dumpers liest gepuffert und ohne gemeinsamen Schnappschuss über alle Tabellen.
 - Fehlende Events ohne EVENT-Recht sind weiter ein Hinweis, keine Warnung (Entscheidung offen).
 - Die übrigen Funde der Prüfung (Wiederherstellen und Aktualisieren, Dumper, Prüfungen, Kleinkram) folgen in

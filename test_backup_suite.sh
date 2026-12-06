@@ -2176,6 +2176,12 @@ ATTRAPPE
     rc=0; out="$( cd "$dir" && PATH="$fake:$PATH" bash ./backup_full_db_files_zip.sh --project=zf --scope=dateien < /dev/null 2>&1 )" || rc=$?
     [ "$rc" -eq 2 ] || { fail "zip mit Exit-Code 12 führte zu Exit-Code $rc statt 2"; return 1; }
     [[ "$out" == *"keine Dateien zum Sichern"* ]] || { fail "Grund für Exit-Code 12 wird nicht genannt"; return 1; }
+
+    # Projektdatei, deren Laden mit einem Fehler endet: Der Lauf sichert, gilt aber nicht als fehlerfrei
+    { echo "DB_COUNT='0'"; echo "SOURCE_FILES_DIR='$dir/site_src'"; echo "false"; } | write_env "$dir" "halb"
+    rc=0; out="$(run_script "$dir" --project=halb --scope=dateien 2>&1)" || rc=$?
+    [ "$rc" -eq 1 ] && [[ "$out" == *"Laden der Projektdatei"* ]] || { fail "Projektdatei mit gescheitertem Befehl am Ende: Exit-Code $rc statt 1 mit Warnung"; return 1; }
+    ls "$dir/halb/"*_files.zip >/dev/null 2>&1 || { fail "Trotz Warnung hätte gesichert werden sollen"; return 1; }
     return 0
 }
 
@@ -2189,6 +2195,8 @@ t_zugangsdaten_nicht_im_archiv() {
     { echo "DB_COUNT='0'"; echo "SOURCE_FILES_DIR='$site'"; } | write_env "$dir" "zweites"
     echo "UPDATE_TOKEN='geheim'" > "$dir/.update.geheim"
     echo "GOTENBERG_URL='https://beispiel.invalid'" > "$dir/.gotenberg"
+    cp "$dir/.env.geheim" "$dir/.env.geheim.bak"
+    cp "$dir/.env.geheim" "$dir/.env.geheim.tmp.4711"
     # Eine gleich benannte Datei der Website selbst gehört weiter ins Archiv
     echo "APP_ENV=production" > "$site/unterordner/.env.production"
     local rc=0 listing
@@ -2198,6 +2206,7 @@ t_zugangsdaten_nicht_im_archiv() {
     grep -q 'backup/\.env\.geheim$' <<< "$listing" && { fail "Die eigene Projektdatei (.env.geheim) liegt im Archiv"; return 1; }
     grep -q 'backup/\.env\.zweites$' <<< "$listing" && { fail "Die Projektdatei eines anderen Projekts liegt im Archiv"; return 1; }
     grep -q 'backup/\.update\.geheim$' <<< "$listing" && { fail "Die Update-Konfiguration liegt im Archiv"; return 1; }
+    grep -q 'backup/\.env\.geheim\.' <<< "$listing" && { fail "Eine Kopie der Projektdatei (.bak, .tmp) liegt im Archiv"; return 1; }
     grep -q 'backup/\.gotenberg$' <<< "$listing" && { fail "Die Screenshot-Konfiguration liegt im Archiv"; return 1; }
     grep -q 'unterordner/\.env\.production$' <<< "$listing" || { fail "Eine .env-Datei der Website selbst fehlt im Archiv"; return 1; }
     grep -q 'site/index.php$' <<< "$listing" || { fail "Website-Dateien fehlen im Archiv"; return 1; }

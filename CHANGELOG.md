@@ -7,6 +7,57 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [2.6.0] - 2026-12-06
+
+Erstes Paket aus der Prüfung durch ein drittes Modell (Dezember 2026): Stellen, an denen ein Lauf Erfolg meldete,
+obwohl nichts oder nur ein Teil gesichert war, und Stellen, an denen Backups verloren gehen konnten.
+
+### Behoben
+- **PHP-Dumper prüft jeden Schreibvorgang.** Bisher wurde kein einziger Schreibvorgang geprüft. War die Platte voll
+  oder das Kontingent erreicht, lief der Dump weiter und endete mit Exit-Code 0. Jetzt bricht er beim ersten
+  gescheiterten Schreiben mit Fehler ab; auch das abschließende Schreiben auf die Platte wird geprüft.
+- **zip-Fehler sind kein Backup.** Exit-Code 12 („nichts zu tun“) galt als Erfolg. Bei anderen Fehlern (zum Beispiel
+  18: Dateien nicht lesbar) blieb das halbe Archiv unter seinem normalen Namen liegen und zählte für Aufbewahrung
+  und Übertragung als Backup. Jetzt ist beides ein Fehler, und ein halbes Archiv wird als `.defekt` markiert.
+- **Leere Dateien sind kein Backup.** Eine Backup-Datei mit 0 Bytes zählte als gültiger Satz und konnte den letzten
+  brauchbaren Satz aus dem Mindestbestand verdrängen. Ein Satz mit leerer Datei gilt jetzt als unvollständig. Ist
+  die Größe einer Datei auf dem Zielserver nicht lesbar, gilt sie als unbekannt, nicht als leer.
+- **Nichts zu sichern ist ein Fehler.** Ein Lauf, für dessen Umfang in der Projektdatei keine Quelle steht (Umfang
+  `db` ohne Datenbank, `dateien` ohne Website-Ordner, `alles` ohne beides), endete mit Exit-Code 0 und Status „ok“.
+  Jetzt Exit-Code 2 und Status „fehler“.
+- **Fehlerhafte Projektdatei:** Eine nicht lesbare `.env`-Datei oder eine mit Syntaxfehler führt nicht mehr zu einem
+  Lauf mit halber Konfiguration, sondern zu Exit-Code 2.
+- **Zwei Übertragungsziele (rsync und SFTP):** Scheiterte rsync und gelang danach SFTP, galt die Übertragung als
+  gelungen, und mit `DELETE_IF_TRANSMITTED` wurden die lokalen Backups gelöscht. Jetzt gilt die Übertragung nur als
+  gelungen, wenn beide Ziele sie haben.
+- **Keine Bereinigung auf dem Zielserver nach gescheiterter Übertragung.** Bisher lief sie trotzdem und löschte dort
+  alte Sätze, ohne dass ein neuer dazugekommen war.
+- **Statusdatei** wird erst vollständig in eine Nachbardatei geschrieben und dann umbenannt. Wer sie liest, sieht nie
+  eine halbe.
+- **Umstellung auf Staffel** (`convert_project_env_to_staffel`) prüft jeden Schritt. Scheitert einer, bleibt die
+  Projektdatei, wie sie war; bisher konnte sie leer überschrieben werden.
+- **Zugangsdaten nicht im Archiv:** Liegt der Skriptordner im Website-Ordner, werden jetzt auch die Projektdateien
+  (`.env.<projekt>`), die Update-Konfigurationen (`.update.*`) und `.gotenberg` vom Datei-Archiv ausgeschlossen.
+- Test mit festem Datum (26.11.2026) in `test_retention_suite.sh`, der ab dem 16.12.2026 fehlgeschlagen wäre.
+
+### Geändert
+- **`KEEP_MIN_SETS` zählt je Sicherungsart.** Bisher zählten Nur-Datenbank- und Nur-Datei-Sätze gemeinsam: Bei
+  täglichen Datenbank- und selteneren Datei-Sicherungen blieb vom Mindestbestand für Dateien nur ein Archiv. Jetzt
+  bleiben die jüngsten N Sätze mit Datenbank und die jüngsten N Sätze mit Datei-Archiv. Es wird dadurch eher mehr
+  behalten als bisher, nie weniger.
+
+### Hinzugefügt
+- `test_backup_suite.sh`: sechs Tests (jetzt 54). `test_retention_suite.sh`: drei Tests (jetzt 22). Fünf der sechs
+  neuen Backup-Tests schlagen mit Version 2.5.1 fehl.
+
+### Bekannt und offen
+- Der PDO-Zweig des PHP-Dumpers liest gepuffert und ohne gemeinsamen Schnappschuss über alle Tabellen.
+- Fehlende Events ohne EVENT-Recht sind weiter ein Hinweis, keine Warnung (Entscheidung offen).
+- Die übrigen Funde der Prüfung (Wiederherstellen und Aktualisieren, Dumper, Prüfungen, Kleinkram) folgen in
+  eigenen Versionen.
+
+---
+
 ## [2.5.1] - 2026-12-05
 
 ### Geändert

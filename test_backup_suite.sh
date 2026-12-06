@@ -1833,9 +1833,10 @@ t_self_update_und_rollback() {
     [ "$rc" -eq 0 ] && [[ "$out" == *"aktuell"* ]] || { fail "Zweiter Update-Aufruf meldet nicht 'aktuell' (Exit $rc)"; return 1; }
     [ "$(cat "$dir/.vorversion/VERSION")" = "$cur" ] || { fail "Zweiter Aufruf hat die Vorversion überschrieben"; return 1; }
 
-    # Die neue Version muss weiterhin arbeiten (Backup-Lauf ohne Datenbank und Dateien)
-    rc=0; ( cd "$dir" && bash ./backup_full_db_files_zip.sh --project=kunde < /dev/null >/dev/null 2>&1 ) || rc=$?
-    [ "$rc" -eq 0 ] || { fail "Backup-Lauf mit der aktualisierten Version endete mit $rc"; return 1; }
+    # Die neue Version muss weiterhin arbeiten. Das Projekt hat weder Datenbank noch Website-Ordner:
+    # Der Lauf muss das sauber als Fehler melden (nichts zu sichern), nicht abstürzen.
+    rc=0; out="$( cd "$dir" && bash ./backup_full_db_files_zip.sh --project=kunde < /dev/null 2>&1 )" || rc=$?
+    [ "$rc" -eq 2 ] && [[ "$out" == *"Nichts zu sichern"* ]] || { printf '%s\n' "$out" | tail -n 8; fail "Backup-Lauf mit der aktualisierten Version endete mit $rc"; return 1; }
 
     # Rollback
     rc=0; out="$(run_update "$dir" "$src" --self-update-rollback 2>&1)" || rc=$?
@@ -2113,6 +2114,171 @@ t_wp_config_nicht_lesbare_werte() {
 
 # ===========================================================================
 # Ausführung
+
+# ===========================================================================
+# Teil H: Falscher Erfolg und Datenverlust (Prüfung Dezember 2026, Paket 1)
+# ===========================================================================
+
+t_nichts_zu_sichern_ist_fehler() {
+    local dir rc out
+    dir="$(new_workdir nichts)"
+    make_site "$dir/site_src"
+    echo "DB_COUNT='0'" | write_env "$dir" "leer"
+    rc=0; out="$(run_script "$dir" --project=leer 2>&1)" || rc=$?
+    [ "$rc" -eq 2 ] || { fail "Projekt ohne Datenbank und ohne Website-Ordner endete mit $rc statt 2"; return 1; }
+    [[ "$out" == *"Nichts zu sichern"* ]] || { fail "Meldung 'Nichts zu sichern' fehlt"; return 1; }
+    grep -q '"status": "fehler"' "$dir/status/leer.last.json" || { fail "Statusdatei meldet keinen Fehler"; return 1; }
+
+    { echo "DB_COUNT='0'"; echo "SOURCE_FILES_DIR='$dir/site_src'"; } | write_env "$dir" "nurdateien"
+    rc=0; run_script "$dir" --project=nurdateien --scope=db >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { fail "Umfang 'db' ohne konfigurierte Datenbank endete mit $rc statt 2"; return 1; }
+    rc=0; run_script "$dir" --project=nurdateien --scope=alles >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] || { fail "Umfang 'alles' mit nur einem Website-Ordner endete mit $rc statt 0"; return 1; }
+
+    # Projektdatei mit Syntaxfehler: kein Lauf mit halber Konfiguration
+    printf "PROJECT_NAME='kaputt'\nPROJEKT_BASIS_DATEINAME='kaputt'\nSOURCE_FILES_DIR='%s\n" "$dir/site_src" > "$dir/.env.kaputt"
+    chmod 600 "$dir/.env.kaputt"
+    rc=0; out="$(run_script "$dir" --project=kaputt 2>&1)" || rc=$?
+    [ "$rc" -eq 2 ] || { fail "Projektdatei mit Syntaxfehler endete mit $rc statt 2"; return 1; }
+    ls "$dir/kaputt/"*_files.zip >/dev/null 2>&1 && { fail "Trotz fehlerhafter Projektdatei wurde gesichert"; return 1; }
+    return 0
+}
+
+t_zip_fehler_ist_kein_backup() {
+    local dir rc out fake
+    dir="$(new_workdir zipfehler)"
+    make_site "$dir/site_src"
+    { echo "DB_COUNT='0'"; echo "SOURCE_FILES_DIR='$dir/site_src'"; } | write_env "$dir" "zf"
+    fake="$dir/fakebin"
+    mkdir -p "$fake"
+    # zip-Attrappe: schreibt ein halbes Archiv und endet mit 18 (Dateien nicht lesbar)
+    cat > "$fake/zip" <<'ATTRAPPE'
+#!/bin/bash
+for a in "$@"; do
+    case "$a" in *_files.zip) printf 'PK halb' > "$a" ;; esac
+done
+exit "${FAKE_ZIP_RC:-18}"
+ATTRAPPE
+    chmod +x "$fake/zip"
+    rc=0; out="$( cd "$dir" && PATH="$fake:$PATH" FAKE_ZIP_RC=18 bash ./backup_full_db_files_zip.sh --project=zf --scope=dateien < /dev/null 2>&1 )" || rc=$?
+    [ "$rc" -eq 2 ] || { fail "zip mit Exit-Code 18 führte zu Exit-Code $rc statt 2"; return 1; }
+    ls "$dir/zf/"*_files.zip >/dev/null 2>&1 && { fail "Halbes Archiv liegt weiter wie ein Backup im Ordner"; return 1; }
+    ls "$dir/zf/"*_files.zip.defekt >/dev/null 2>&1 || { fail "Halbes Archiv wurde nicht als defekt markiert"; return 1; }
+    grep -q '"status": "fehler"' "$dir/status/zf.last.json" || { fail "Statusdatei meldet keinen Fehler"; return 1; }
+
+    # Exit-Code 12 (nichts zu tun) galt bisher als Erfolg
+    rm -f "$dir/zf/"*
+    cat > "$fake/zip" <<'ATTRAPPE'
+#!/bin/bash
+exit 12
+ATTRAPPE
+    sleep 1
+    rc=0; out="$( cd "$dir" && PATH="$fake:$PATH" bash ./backup_full_db_files_zip.sh --project=zf --scope=dateien < /dev/null 2>&1 )" || rc=$?
+    [ "$rc" -eq 2 ] || { fail "zip mit Exit-Code 12 führte zu Exit-Code $rc statt 2"; return 1; }
+    [[ "$out" == *"keine Dateien zum Sichern"* ]] || { fail "Grund für Exit-Code 12 wird nicht genannt"; return 1; }
+    return 0
+}
+
+t_zugangsdaten_nicht_im_archiv() {
+    local site="$TEST_TMP/geheim/site"
+    make_site "$site"
+    mkdir -p "$site/backup" "$site/unterordner"
+    cp "$MAIN_SCRIPT" "$site/backup/backup_full_db_files_zip.sh"
+    local dir="$site/backup"
+    { echo "DB_COUNT='0'"; echo "SOURCE_FILES_DIR='$site'"; } | write_env "$dir" "geheim"
+    { echo "DB_COUNT='0'"; echo "SOURCE_FILES_DIR='$site'"; } | write_env "$dir" "zweites"
+    echo "UPDATE_TOKEN='geheim'" > "$dir/.update.geheim"
+    echo "GOTENBERG_URL='https://beispiel.invalid'" > "$dir/.gotenberg"
+    # Eine gleich benannte Datei der Website selbst gehört weiter ins Archiv
+    echo "APP_ENV=production" > "$site/unterordner/.env.production"
+    local rc=0 listing
+    run_script "$dir" --project=geheim --scope=dateien >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] || { fail "Lauf endete mit $rc"; return 1; }
+    listing="$(unzip -Z1 "$(ls "$dir/geheim/"*_files.zip | tail -n 1)")"
+    grep -q 'backup/\.env\.geheim$' <<< "$listing" && { fail "Die eigene Projektdatei (.env.geheim) liegt im Archiv"; return 1; }
+    grep -q 'backup/\.env\.zweites$' <<< "$listing" && { fail "Die Projektdatei eines anderen Projekts liegt im Archiv"; return 1; }
+    grep -q 'backup/\.update\.geheim$' <<< "$listing" && { fail "Die Update-Konfiguration liegt im Archiv"; return 1; }
+    grep -q 'backup/\.gotenberg$' <<< "$listing" && { fail "Die Screenshot-Konfiguration liegt im Archiv"; return 1; }
+    grep -q 'unterordner/\.env\.production$' <<< "$listing" || { fail "Eine .env-Datei der Website selbst fehlt im Archiv"; return 1; }
+    grep -q 'site/index.php$' <<< "$listing" || { fail "Website-Dateien fehlen im Archiv"; return 1; }
+    return 0
+}
+
+t_statusdatei_vollstaendig_geschrieben() {
+    local dir rc
+    dir="$(new_workdir statusatomar)"
+    make_site "$dir/site_src"
+    { echo "DB_COUNT='0'"; echo "SOURCE_FILES_DIR='$dir/site_src'"; } | write_env "$dir" "st"
+    mkdir -p "$dir/status"
+    echo '{"alt": true}' > "$dir/status/st.last.json"
+    rc=0; run_script "$dir" --project=st --scope=dateien >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] || { fail "Lauf endete mit $rc"; return 1; }
+    grep -q '"status": "ok"' "$dir/status/st.last.json" || { fail "Statusdatei wurde nicht ersetzt"; return 1; }
+    [ "$(tail -c 2 "$dir/status/st.last.json" | head -c 1)" = "}" ] || { fail "Statusdatei endet nicht mit der schließenden Klammer"; return 1; }
+    ls "$dir/status/"*.tmp.* >/dev/null 2>&1 && { fail "Temporäre Statusdatei blieb liegen"; return 1; }
+    [ "$(ls "$dir/status/" | grep -vc '^\.htaccess$')" = "1" ] || { ls -la "$dir/status"; fail "Im Statusordner liegt mehr als die eine Statusdatei"; return 1; }
+    return 0
+}
+
+t_rsync_scheitert_sftp_gelingt() {
+    need_sshd || return $?
+    command -v rsync >/dev/null 2>&1 || { skip "rsync nicht installiert"; return $?; }
+    local dir rc out old_ts
+    dir="$(new_workdir zweiziele)"
+    make_site "$dir/site_src"
+    mkdir -p "$dir/remote_sftp"
+    {
+        echo "DB_COUNT='0'"
+        echo "SOURCE_FILES_DIR='$dir/site_src'"
+        echo "RETENTION_MODE='tage'"
+        echo "KEEP_DAILY_DAYS=14"
+        echo "KEEP_MIN_SETS=1"
+        echo "DELETE_IF_TRANSMITTED='true'"
+        # rsync-Ziel, das es nicht gibt (auch der Elternordner fehlt): rsync scheitert, SFTP gelingt
+        rsync_env_lines "$dir/gibt/es/nicht/ziel"
+        sftp_env_lines "$dir/remote_sftp"
+    } | write_env "$dir" "zz"
+    old_ts="$(ts_days_ago 40)"
+    echo "alt" > "$dir/remote_sftp/zz_${old_ts}_files.zip"
+    rc=0; out="$(run_script "$dir" --project=zz --scope=dateien 2>&1)" || rc=$?
+    [ "$rc" -eq 1 ] || { printf '%s\n' "$out" | tail -n 15; fail "Lauf mit gescheitertem rsync endete mit $rc statt 1"; return 1; }
+    ls "$dir/zz/"*_files.zip >/dev/null 2>&1 || { fail "Lokales Backup wurde gelöscht, obwohl das rsync-Ziel es nicht hat"; return 1; }
+    [ -f "$dir/remote_sftp/zz_${old_ts}_files.zip" ] || { fail "Auf dem SFTP-Ziel wurde aufgeräumt, obwohl die Übertragung nicht vollständig gelungen ist"; return 1; }
+    grep -A3 '"uebertragen"' "$dir/status/zz.last.json" | grep -q '"ok": false' || { fail "Statusdatei meldet die Übertragung als gelungen"; return 1; }
+    [[ "$out" == *"Aufbewahrungsbereinigung auf dem Zielserver wird übersprungen"* ]] || { fail "Hinweis auf übersprungene Bereinigung fehlt"; return 1; }
+    return 0
+}
+
+t_php_dumper_platte_voll() {
+    need_db || return $?
+    need_php || return $?
+    [ -c /dev/full ] || { skip "/dev/full gibt es hier nicht (z. B. macOS)"; return $?; }
+    create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
+    local dir rc log
+    dir="$(new_workdir dumpvoll)"
+    log="$dir/dump.log"
+    : > "$log"
+    rc=0
+    (
+        cd "$dir"
+        source "$MAIN_SCRIPT" --source-only
+        parse_db_host "$TEST_DB_HOST"
+        backup_db_via_php "$DB_CONN_HOST" "$DB_CONN_PORT" "$TEST_DB_USER" "$TEST_DB_PASSWORD" "$TEST_DB_NAME" "/dev/full" "$log" "$DB_CONN_SOCKET"
+    ) || rc=$?
+    [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] || { cat "$log"; fail "PHP-Dumper meldet Erfolg (Exit-Code $rc), obwohl kein Byte geschrieben werden konnte"; return 1; }
+    grep -q "Schreiben in die Zieldatei gescheitert" "$log" || { cat "$log"; fail "Meldung zum gescheiterten Schreiben fehlt"; return 1; }
+    # Gegenprobe: In eine normale Datei schreibt derselbe Aufruf einen vollständigen Dump
+    rc=0
+    (
+        cd "$dir"
+        source "$MAIN_SCRIPT" --source-only
+        parse_db_host "$TEST_DB_HOST"
+        backup_db_via_php "$DB_CONN_HOST" "$DB_CONN_PORT" "$TEST_DB_USER" "$TEST_DB_PASSWORD" "$TEST_DB_NAME" "$dir/gut.sql" "$log" "$DB_CONN_SOCKET"
+    ) || rc=$?
+    [ "$rc" -eq 0 ] && tail -n 1 "$dir/gut.sql" | grep -q -- "-- Dump completed" || { cat "$log"; fail "PHP-Dumper schreibt in eine normale Datei keinen vollständigen Dump (Exit-Code $rc)"; return 1; }
+    return 0
+}
+
 # ===========================================================================
 
 echo "--- Teil A: Statische Prüfungen ---"
@@ -2178,6 +2344,15 @@ run_test "wp-config.php mit PHP-CLI auslesen" t_wp_config_mit_php
 run_test "wp-config.php, wenn 'php' die CGI-Variante ist (Strato)" t_wp_config_mit_cgi_php
 run_test "Erkennung eines nutzbaren PHP-CLI, BACKUP_PHP_BIN" t_php_cli_erkennung
 run_test "Hinweis, wenn Werte nicht in der Datei stehen (getenv, require)" t_wp_config_nicht_lesbare_werte
+
+echo
+echo "--- Falscher Erfolg und Datenverlust ---"
+run_test "Nichts zu sichern ist ein Fehler, fehlerhafte Projektdatei auch" t_nichts_zu_sichern_ist_fehler
+run_test "zip scheitert (12, 18): kein Backup, halbes Archiv wird .defekt" t_zip_fehler_ist_kein_backup
+run_test "Projektdateien mit Zugangsdaten liegen nicht im Archiv" t_zugangsdaten_nicht_im_archiv
+run_test "Statusdatei wird vollständig geschrieben und ersetzt" t_statusdatei_vollstaendig_geschrieben
+run_test "rsync scheitert, SFTP gelingt: nichts löschen, weder lokal noch entfernt" t_rsync_scheitert_sftp_gelingt
+run_test "PHP-Dumper: volle Platte ist ein Fehler" t_php_dumper_platte_voll
 
 echo
 echo "======================================"

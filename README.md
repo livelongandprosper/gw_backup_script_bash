@@ -74,7 +74,9 @@ Fertig! Danach können Backups und Updates jederzeit interaktiv per Menü oder a
 - **Ehrliche Exit-Codes**:
   - `0` = Alles in Ordnung
   - `1` = Warnungen (z.B. Übertragung fehlgeschlagen, aber lokale Backups intakt; Größenabweichung > 30 %)
-  - `2` = Fehler (Dump oder Datei-ZIP fehlt/defekt; mysqldump/zip fehlgeschlagen)
+  - `2` = Fehler (Dump oder Datei-ZIP fehlt/defekt; mysqldump/zip fehlgeschlagen; für den gewählten Umfang ist in der Projektdatei nichts zu sichern; Projektdatei nicht lesbar)
+  - Bei zwei Übertragungszielen (rsync und SFTP) gilt die Übertragung nur als gelungen, wenn beide gelungen sind. Nach einer gescheiterten Übertragung wird auf dem Zielserver nichts gelöscht.
+  - Der Mindestbestand (`KEEP_MIN_SETS`) gilt getrennt für Sätze mit Datenbank und Sätze mit Datei-Archiv. Dateien mit 0 Bytes zählen nicht als Backup.
 - **Maschinenlesbarer Status & CLI-JSON**:
   - nach jedem Lauf wird `status/<PROJEKT>.last.json` geschrieben
   - `--json` gibt den Status als reines JSON auf `stdout` aus (restliche Ausgaben auf `stderr`)
@@ -371,8 +373,8 @@ aktualisiert werden.
 ### Tests ###
 
 ```
-./test_retention_suite.sh     # Aufbewahrung (19 Tests, benötigt weder Datenbank noch Netzwerk)
-./test_backup_suite.sh        # Backup, Restore, Selbstprüfung, Sperren, SFTP/rsync, Self-Update, wp-config (42 Tests)
+./test_retention_suite.sh     # Aufbewahrung (22 Tests, benötigt weder Datenbank noch Netzwerk)
+./test_backup_suite.sh        # Backup, Restore, Selbstprüfung, Sperren, SFTP/rsync, Self-Update, wp-config (54 Tests)
 ```
 
 `test_backup_suite.sh` legt eine eigene Testdatenbank `backuptest_<pid>` an, sichert sie mit jedem

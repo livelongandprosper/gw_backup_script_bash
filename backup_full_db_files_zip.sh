@@ -28,7 +28,7 @@ before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
 # (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='2.5.1'
+SCRIPT_VERSION='2.6.0'
 
 ###
 # BackupScript zum Backup von Websites
@@ -567,7 +567,8 @@ function sftp_list_remote_files() {
         f_size=$(awk '{print $5}' <<< "$line")
         f_name=$(awk '{for(i=9;i<=NF;++i) printf "%s%s", $i, (i==NF?"":" ")}' <<< "$line")
         [ -z "$f_name" ] && continue
-        [[ "$f_size" =~ ^[0-9]+$ ]] || f_size=0
+        # Nicht lesbare Größe heißt "unbekannt", nicht "leer": Sonst gälte die Datei später als kaputtes Backup.
+        [[ "$f_size" =~ ^[0-9]+$ ]] || f_size="?"
         SFTP_LIST_NAMES+=("$f_name")
         SFTP_LIST_SIZES+=("$f_size")
     done <<< "$SFTP_LIST_OUTPUT"
@@ -856,7 +857,8 @@ function group_backup_sets() {
     local i
     for ((i=0; i<raw_count; i++)); do
         local fname="${RAW_FILES[$i]}"
-        local fsize="${RAW_SIZES[$i]:-0}"
+        # "?" = Größe unbekannt (zählt als vorhanden), "0" = leere Datei (zählt nicht als Backup)
+        local fsize="${RAW_SIZES[$i]:-?}"
         if parse_backup_filename "$fname" "$project_basis"; then
             local dbname_clean="${PARSED_BACKUP_DBNAME:--}"
             parsed_lines+=("$PARSED_BACKUP_TS|$PARSED_BACKUP_TYPE|$dbname_clean|$fsize|$(basename "$fname")")
@@ -874,6 +876,7 @@ function group_backup_sets() {
     local set_file_list=()
     local set_dbs=()
     local set_has_files=0
+    local set_empty=()
 
     _finalize_set() {
         [ -z "$current_ts" ] && return 0
@@ -902,6 +905,16 @@ function group_backup_sets() {
                     has_all_dbs=0
                     missing_items+=("DB:$exp_db")
                 fi
+            done
+        fi
+
+        # Eine Datei mit 0 Bytes ist kein Backup. Der Satz gilt als unvollständig, damit er weder als
+        # Mindestbestand zählt noch eine Woche oder einen Monat "abdeckt".
+        if [ "${#set_empty[@]}" -gt 0 ]; then
+            is_complete=0
+            local e_f
+            for e_f in "${set_empty[@]}"; do
+                missing_items+=("leer:$e_f")
             done
         fi
 
@@ -940,11 +953,16 @@ function group_backup_sets() {
             set_file_list=()
             set_dbs=()
             set_has_files=0
+            set_empty=()
         fi
 
-        set_bytes=$((set_bytes + r_size))
         set_files_count=$((set_files_count + 1))
         set_file_list+=("$r_fname")
+        if [ "$r_size" = "0" ]; then
+            set_empty+=("$r_fname")
+            continue
+        fi
+        [[ "$r_size" =~ ^[0-9]+$ ]] && set_bytes=$((set_bytes + r_size))
         if [ "$r_type" = "db" ]; then
             [ "$r_dbname" != "-" ] && set_dbs+=("$r_dbname")
         elif [ "$r_type" = "files" ]; then
@@ -1007,6 +1025,8 @@ function evaluate_retention_sets() {
     local seen_months_db=" "
     local seen_months_files=" "
     local succ_rank=0
+    local rank_db=0
+    local rank_files=0
     local has_newer_complete=0
     local kept_any_db=0
     local kept_any_files=0
@@ -1043,6 +1063,8 @@ function evaluate_retention_sets() {
 
         # Vollständiger Satz
         succ_rank=$((succ_rank + 1))
+        [ "$has_db" = "1" ] && rank_db=$((rank_db + 1))
+        [ "$has_files" = "1" ] && rank_files=$((rank_files + 1))
         has_newer_complete=1
 
         local decision="LOESCHEN"
@@ -1077,10 +1099,11 @@ function evaluate_retention_sets() {
             fi
         fi
 
-        # Mindestbestand: die jüngsten N vollständigen Sätze sowie jeweils der jüngste Satz
-        # mit Datenbank(en) bzw. mit Datei-Archiv bleiben unabhängig vom Alter erhalten.
+        # Mindestbestand: die jüngsten N Sätze mit Datenbank(en) und die jüngsten N Sätze mit Datei-Archiv
+        # bleiben unabhängig vom Alter erhalten, je Sicherungsart getrennt gezählt. Sonst verbrauchen tägliche
+        # Nur-Datenbank-Sätze den Mindestbestand, und von den selteneren Datei-Archiven bliebe nur eines.
         if [ "$decision" != "BEHALTEN" ]; then
-            if [ "$succ_rank" -le "$min_sets" ]; then
+            if { [ "$has_db" = "1" ] && [ "$rank_db" -le "$min_sets" ]; } || { [ "$has_files" = "1" ] && [ "$rank_files" -le "$min_sets" ]; }; then
                 decision="BEHALTEN"
                 reason="minimum"
             elif { [ "$has_db" = "1" ] && [ "$kept_any_db" -eq 0 ]; } || { [ "$has_files" = "1" ] && [ "$kept_any_files" -eq 0 ]; }; then
@@ -1411,7 +1434,7 @@ function _apply_retention_remote_target() {
     for ((l_i=0; l_i<${#SFTP_LIST_NAMES[@]}; l_i++)); do
         if parse_backup_filename "${SFTP_LIST_NAMES[$l_i]}" "$p_basis"; then
             RAW_FILES+=("${SFTP_LIST_NAMES[$l_i]}")
-            RAW_SIZES+=("${SFTP_LIST_SIZES[$l_i]:-0}")
+            RAW_SIZES+=("${SFTP_LIST_SIZES[$l_i]:-?}")
         fi
     done
 
@@ -4238,9 +4261,17 @@ function convert_project_env_to_staffel() {
     [ -f "$env_f" ] || return 1
 
     # Hinweis: .bak-Dateien werden von refresh_env_files/is_project_env_file ausdrücklich NICHT als Projekt behandelt
+    # Jeder Schritt wird geprüft. Scheitert einer, bleibt die Projektdatei, wie sie war.
     local bak_f="${env_f}.bak"
-    cp -p "$env_f" "$bak_f"
+    if ! cp -p "$env_f" "$bak_f"; then
+        echo "FEHLER: Sicherungskopie '$bak_f' konnte nicht angelegt werden. Die Projektdatei bleibt unverändert." >&2
+        return 1
+    fi
     chmod 600 "$bak_f" 2>/dev/null || true
+    if [ ! -r "$env_f" ] || ! bash -n "$env_f" 2>/dev/null; then
+        echo "FEHLER: Die Projektdatei '$env_f' ist nicht lesbar oder enthält einen Syntaxfehler. Sie bleibt unverändert." >&2
+        return 1
+    fi
 
     local PROJEKT_BASIS_DATEINAME=""
     local RETENTION_MODE=""
@@ -4263,9 +4294,17 @@ function convert_project_env_to_staffel() {
     local current_ret_remote="${RETENTION_REMOTE:-yes}"
 
     local tmp_f="${env_f}.tmp.$$"
-    grep -vE "^(RETENTION_MODE|KEEP_DAILY_DAYS|KEEP_WEEKLY_DAYS|KEEP_MONTHLY_DAYS|KEEP_MIN_SETS|RETENTION_REMOTE)=" "$env_f" > "$tmp_f" || true
+    # grep endet mit 1, wenn keine Zeile übrig bleibt, und mit 2 bei einem echten Fehler (Datei nicht lesbar,
+    # Platte voll). Nur der zweite Fall ist ein Abbruchgrund.
+    local grep_rc=0
+    ( umask 077; grep -vE "^(RETENTION_MODE|KEEP_DAILY_DAYS|KEEP_WEEKLY_DAYS|KEEP_MONTHLY_DAYS|KEEP_MIN_SETS|RETENTION_REMOTE)=" "$env_f" > "$tmp_f" ) || grep_rc=$?
+    if [ "$grep_rc" -ge 2 ] || [ ! -f "$tmp_f" ]; then
+        rm -f "$tmp_f" 2>/dev/null
+        echo "FEHLER: Die Projektdatei '$env_f' konnte nicht umgeschrieben werden. Sie bleibt unverändert." >&2
+        return 1
+    fi
 
-    cat >> "$tmp_f" <<EOF
+    if ! cat >> "$tmp_f" <<EOF
 
 # Aufbewahrungsregeln (Retention / Großvater-Vater-Sohn)
 RETENTION_MODE='staffel'
@@ -4275,9 +4314,28 @@ KEEP_MONTHLY_DAYS=$current_k_monthly
 KEEP_MIN_SETS=$current_k_min
 RETENTION_REMOTE='$current_ret_remote'
 EOF
-
-    mv "$tmp_f" "$env_f"
-    chmod 600 "$env_f" 2>/dev/null || true
+    then
+        rm -f "$tmp_f" 2>/dev/null
+        echo "FEHLER: Die neue Projektdatei konnte nicht vollständig geschrieben werden. '$env_f' bleibt unverändert." >&2
+        return 1
+    fi
+    # Die neue Datei muss gültig sein und alle übernommenen Zeilen plus den neuen Block enthalten.
+    # Erst dann ersetzt sie die alte.
+    local erwartet
+    erwartet="$(grep -cvE "^(RETENTION_MODE|KEEP_DAILY_DAYS|KEEP_WEEKLY_DAYS|KEEP_MONTHLY_DAYS|KEEP_MIN_SETS|RETENTION_REMOTE)=" "$env_f" 2>/dev/null)"
+    local vorhanden
+    vorhanden="$(wc -l < "$tmp_f" 2>/dev/null | tr -d ' ')"
+    if ! bash -n "$tmp_f" 2>/dev/null || ! [[ "$erwartet" =~ ^[0-9]+$ ]] || ! [[ "$vorhanden" =~ ^[0-9]+$ ]] || [ "$vorhanden" -lt $((erwartet + 7)) ]; then
+        rm -f "$tmp_f" 2>/dev/null
+        echo "FEHLER: Die neue Projektdatei ist unvollständig. '$env_f' bleibt unverändert." >&2
+        return 1
+    fi
+    chmod 600 "$tmp_f" 2>/dev/null || true
+    if ! mv "$tmp_f" "$env_f"; then
+        rm -f "$tmp_f" 2>/dev/null
+        echo "FEHLER: Die Projektdatei '$env_f' konnte nicht ersetzt werden. Sie bleibt unverändert." >&2
+        return 1
+    fi
     return 0
 }
 
@@ -4846,6 +4904,21 @@ function backup_db_via_php() {
             return $val !== "" && preg_match("//u", $val) !== 1;
         };
 
+        // Jeder Schreibvorgang wird geprüft. Ist die Platte voll oder das Kontingent erreicht, endet der Dump
+        // sofort mit einem Fehler, statt still weiterzulaufen und am Ende wie ein vollständiger Dump auszusehen.
+        function schreiben($fh, $s) {
+            $len = strlen($s);
+            $weg = 0;
+            while ($weg < $len) {
+                $n = @fwrite($fh, $weg === 0 ? $s : substr($s, $weg));
+                if ($n === false || $n === 0) {
+                    fwrite(STDERR, "PHP-Dumper: Schreiben in die Zieldatei gescheitert (Platte voll oder Kontingent erreicht?)\n");
+                    exit(1);
+                }
+                $weg += $n;
+            }
+        }
+
         $fh = @fopen($out, "wb");
         if (!$fh) {
             fwrite(STDERR, "PHP-Dumper: Zieldatei nicht beschreibbar: $out\n");
@@ -4853,13 +4926,13 @@ function backup_db_via_php() {
         }
 
         $writeHeader = function($serverVer) use ($fh, $host, $db) {
-            fwrite($fh, "-- MySQL dump (PHP Fallback)\n");
-            fwrite($fh, "-- Host: $host    Database: $db\n");
-            fwrite($fh, "-- Server version: $serverVer\n");
-            fwrite($fh, "-- ------------------------------------------------------\n\n");
-            fwrite($fh, "SET NAMES utf8mb4;\n");
-            fwrite($fh, "SET FOREIGN_KEY_CHECKS=0;\n");
-            fwrite($fh, "SET SQL_MODE=\x27NO_AUTO_VALUE_ON_ZERO\x27;\n\n");
+            schreiben($fh, "-- MySQL dump (PHP Fallback)\n");
+            schreiben($fh, "-- Host: $host    Database: $db\n");
+            schreiben($fh, "-- Server version: $serverVer\n");
+            schreiben($fh, "-- ------------------------------------------------------\n\n");
+            schreiben($fh, "SET NAMES utf8mb4;\n");
+            schreiben($fh, "SET FOREIGN_KEY_CHECKS=0;\n");
+            schreiben($fh, "SET SQL_MODE=\x27NO_AUTO_VALUE_ON_ZERO\x27;\n\n");
         };
 
         if ($useMysqli) {
@@ -4898,8 +4971,8 @@ function backup_db_via_php() {
                     fclose($fh);
                     exit(1);
                 }
-                fwrite($fh, "DROP TABLE IF EXISTS $qTbl;\n");
-                fwrite($fh, $crRow[1] . ";\n\n");
+                schreiben($fh, "DROP TABLE IF EXISTS $qTbl;\n");
+                schreiben($fh, $crRow[1] . ";\n\n");
                 $cr->free();
 
                 $dataRes = $mysqli->query("SELECT * FROM $qTbl", MYSQLI_USE_RESULT);
@@ -4931,15 +5004,15 @@ function backup_db_via_php() {
                     $batch[] = $tuple;
                     $batchBytes += strlen($tuple);
                     if (count($batch) >= 100 || $batchBytes >= 524288) {
-                        fwrite($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
+                        schreiben($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
                         $batch = [];
                         $batchBytes = 0;
                     }
                 }
                 if (count($batch) > 0) {
-                    fwrite($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
+                    schreiben($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
                 }
-                fwrite($fh, "\n");
+                schreiben($fh, "\n");
                 $dataRes->free();
             }
 
@@ -4981,8 +5054,8 @@ function backup_db_via_php() {
             foreach ($tables as $tbl) {
                 $qTbl = "`" . str_replace("`", "``", $tbl) . "`";
                 $crRow = $pdo->query("SHOW CREATE TABLE $qTbl", PDO::FETCH_NUM)->fetch();
-                fwrite($fh, "DROP TABLE IF EXISTS $qTbl;\n");
-                fwrite($fh, $crRow[1] . ";\n\n");
+                schreiben($fh, "DROP TABLE IF EXISTS $qTbl;\n");
+                schreiben($fh, $crRow[1] . ";\n\n");
 
                 $stmt = $pdo->query("SELECT * FROM $qTbl", PDO::FETCH_NUM);
                 // BIT-Spalten liefert PDO als Dezimalzahl - diese müssen als Zahl (nicht als String) geschrieben werden
@@ -5012,15 +5085,15 @@ function backup_db_via_php() {
                     $batch[] = $tuple;
                     $batchBytes += strlen($tuple);
                     if (count($batch) >= 100 || $batchBytes >= 524288) {
-                        fwrite($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
+                        schreiben($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
                         $batch = [];
                         $batchBytes = 0;
                     }
                 }
                 if (count($batch) > 0) {
-                    fwrite($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
+                    schreiben($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
                 }
-                fwrite($fh, "\n");
+                schreiben($fh, "\n");
             }
 
             $pdoFehler = "";
@@ -5060,19 +5133,19 @@ function backup_db_via_php() {
                 if (strpos($createSql, $kandidat) === false) { $delim = $kandidat; break; }
             }
             $zone = $mitZeitzone ? (string)($zeile["time_zone"] ?? "") : "";
-            fwrite($fh, "SET @alt_sql_mode=@@sql_mode, @alt_cs_client=@@character_set_client, @alt_cs_results=@@character_set_results, @alt_col_conn=@@collation_connection" . ($zone !== "" ? ", @alt_time_zone=@@time_zone" : "") . ";\n");
-            fwrite($fh, "SET sql_mode=" . $lit($zeile["sql_mode"] ?? "") . ";\n");
+            schreiben($fh, "SET @alt_sql_mode=@@sql_mode, @alt_cs_client=@@character_set_client, @alt_cs_results=@@character_set_results, @alt_col_conn=@@collation_connection" . ($zone !== "" ? ", @alt_time_zone=@@time_zone" : "") . ";\n");
+            schreiben($fh, "SET sql_mode=" . $lit($zeile["sql_mode"] ?? "") . ";\n");
             if ($istName($zeile["character_set_client"] ?? null)) {
-                fwrite($fh, "SET character_set_client=" . $zeile["character_set_client"] . ", character_set_results=" . $zeile["character_set_client"] . ";\n");
+                schreiben($fh, "SET character_set_client=" . $zeile["character_set_client"] . ", character_set_results=" . $zeile["character_set_client"] . ";\n");
             }
             if ($istName($zeile["collation_connection"] ?? null)) {
-                fwrite($fh, "SET collation_connection=" . $zeile["collation_connection"] . ";\n");
+                schreiben($fh, "SET collation_connection=" . $zeile["collation_connection"] . ";\n");
             }
             if ($zone !== "") {
-                fwrite($fh, "SET time_zone=" . $lit($zone) . ";\n");
+                schreiben($fh, "SET time_zone=" . $lit($zone) . ";\n");
             }
-            fwrite($fh, "DELIMITER $delim\n" . $createSql . " $delim\nDELIMITER ;\n");
-            fwrite($fh, "SET sql_mode=@alt_sql_mode, character_set_client=@alt_cs_client, character_set_results=@alt_cs_results, collation_connection=@alt_col_conn" . ($zone !== "" ? ", time_zone=@alt_time_zone" : "") . ";\n\n");
+            schreiben($fh, "DELIMITER $delim\n" . $createSql . " $delim\nDELIMITER ;\n");
+            schreiben($fh, "SET sql_mode=@alt_sql_mode, character_set_client=@alt_cs_client, character_set_results=@alt_cs_results, collation_connection=@alt_col_conn" . ($zone !== "" ? ", time_zone=@alt_time_zone" : "") . ";\n\n");
         };
 
         // Prozeduren und Funktionen
@@ -5090,7 +5163,7 @@ function backup_db_via_php() {
                     $warn("$art $name konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
                     continue;
                 }
-                fwrite($fh, "DROP $art IF EXISTS " . $qn($name) . ";\n");
+                schreiben($fh, "DROP $art IF EXISTS " . $qn($name) . ";\n");
                 $block($text, $cr[0], false);
             }
         }
@@ -5114,15 +5187,15 @@ function backup_db_via_php() {
             $viewTexte[$vw] = [$text, $spalten];
         }
         foreach ($viewTexte as $vw => $teile) {
-            fwrite($fh, "DROP VIEW IF EXISTS " . $qn($vw) . ";\n");
+            schreiben($fh, "DROP VIEW IF EXISTS " . $qn($vw) . ";\n");
             if ($teile[1]) {
-                fwrite($fh, "CREATE VIEW " . $qn($vw) . " AS SELECT " . implode(", ", $teile[1]) . ";\n");
+                schreiben($fh, "CREATE VIEW " . $qn($vw) . " AS SELECT " . implode(", ", $teile[1]) . ";\n");
             }
         }
-        if ($viewTexte) { fwrite($fh, "\n"); }
+        if ($viewTexte) { schreiben($fh, "\n"); }
         foreach ($viewTexte as $vw => $teile) {
-            fwrite($fh, "DROP VIEW IF EXISTS " . $qn($vw) . ";\n");
-            fwrite($fh, $teile[0] . ";\n\n");
+            schreiben($fh, "DROP VIEW IF EXISTS " . $qn($vw) . ";\n");
+            schreiben($fh, $teile[0] . ";\n\n");
         }
 
         // Trigger, je Tabelle in der Reihenfolge, in der sie auslösen
@@ -5143,7 +5216,7 @@ function backup_db_via_php() {
                 $warn("Trigger $name konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
                 continue;
             }
-            fwrite($fh, "DROP TRIGGER IF EXISTS " . $qn($name) . ";\n");
+            schreiben($fh, "DROP TRIGGER IF EXISTS " . $qn($name) . ";\n");
             $block($text, $cr[0], false);
         }
 
@@ -5162,13 +5235,16 @@ function backup_db_via_php() {
                 $warn("Event $name konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
                 continue;
             }
-            fwrite($fh, "DROP EVENT IF EXISTS " . $qn($name) . ";\n");
+            schreiben($fh, "DROP EVENT IF EXISTS " . $qn($name) . ";\n");
             $block($text, $cr[0], true);
         }
 
-        fwrite($fh, "SET FOREIGN_KEY_CHECKS=1;\n");
-        fwrite($fh, "-- Dump completed on " . date("Y-m-d H:i:s") . "\n");
-        fclose($fh);
+        schreiben($fh, "SET FOREIGN_KEY_CHECKS=1;\n");
+        schreiben($fh, "-- Dump completed on " . date("Y-m-d H:i:s") . "\n");
+        if (!fflush($fh) || !fclose($fh)) {
+            fwrite(STDERR, "PHP-Dumper: Die Zieldatei konnte nicht vollständig auf die Platte geschrieben werden\n");
+            exit(1);
+        }
         exit($warnungen > 0 ? 3 : 0);
     ' 2>> "$log_target"
     local php_dump_rc=$?
@@ -5492,6 +5568,14 @@ function build_self_exclude_patterns() {
             other_basis="$(sed -n "s/^PROJEKT_BASIS_DATEINAME=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" "$env_f" 2>/dev/null | tail -n 1)"
             [ -z "$other_basis" ] && other_basis="$(project_name_from_env_file "$env_f")"
             SELF_EXCLUDE_PATTERNS+=("${anchor}/${other_basis}/${other_basis}_*")
+            # Die Projektdatei selbst enthält Zugangsdaten und gehört nicht ins Archiv der Website
+            SELF_EXCLUDE_PATTERNS+=("${anchor}/$(basename "$env_f")")
+        done
+        # Ebenso die Update-Konfigurationen und die Screenshot-Konfiguration (Zugangsdaten, Tokens)
+        local cfg_f
+        for cfg_f in "$basename"/.update.* "$basename"/.gotenberg*; do
+            [ -f "$cfg_f" ] || continue
+            SELF_EXCLUDE_PATTERNS+=("${anchor}/$(basename "$cfg_f")")
         done
         SELF_EXCLUDE_PATTERNS+=("${anchor}/log/*" "${anchor}/status/*" "${anchor}/update-runs/*" "${anchor}/.ssh/*" "${anchor}/.vorversion/*")
     done
@@ -5524,6 +5608,7 @@ function run_backup_for_project() {
 
     local transmitted_method=""
     local transmitted_ok="false"
+    local uebertragung_gescheitert="false"
     local local_deleted="false"
 
     # Alte Werte aus einem zuvor gesicherten Projekt entfernen, damit nichts
@@ -5531,7 +5616,12 @@ function run_backup_for_project() {
     # aktuelle .env-Datei die Variable nicht selbst setzt.
     reset_project_config_variables
 
-    # .env laden
+    # .env laden. Eine nicht lesbare oder fehlerhafte Datei darf nicht zu einem Lauf mit halber Konfiguration führen.
+    if [ ! -r "$project_env_file" ] || ! bash -n "$project_env_file" 2>/dev/null; then
+        echo "FEHLER: Die Projektdatei '$project_env_file' ist nicht lesbar oder enthält einen Syntaxfehler. Dieses Projekt wird nicht gesichert." >&2
+        [ "${overall_exitcode:-0}" -lt 2 ] && overall_exitcode=2
+        return 2
+    fi
     # shellcheck source=/dev/null
     source "$project_env_file"
 
@@ -5686,6 +5776,28 @@ function run_backup_for_project() {
         fi
     fi
 
+    # Gibt es für den gewählten Umfang gar nichts zu sichern, ist das kein Erfolg: Ein Lauf, der nichts sichert,
+    # darf nicht mit "ok" enden.
+    local hat_db_quelle="false"
+    local hat_datei_quelle="false"
+    local quelle_i
+    for ((quelle_i=0; quelle_i<${#db_names[@]}; quelle_i++)); do
+        [ -n "${db_names[$quelle_i]}" ] && hat_db_quelle="true"
+    done
+    [ -n "$source_files_dir" ] && hat_datei_quelle="true"
+    local nichts_grund=""
+    case "$run_scope" in
+        db)      [ "$hat_db_quelle" = "true" ] || nichts_grund="Umfang 'db', aber in der Projektdatei ist keine Datenbank konfiguriert" ;;
+        dateien) [ "$hat_datei_quelle" = "true" ] || nichts_grund="Umfang 'dateien', aber in der Projektdatei ist kein Website-Ordner (SOURCE_FILES_DIR) konfiguriert" ;;
+        *)       { [ "$hat_db_quelle" = "true" ] || [ "$hat_datei_quelle" = "true" ]; } || nichts_grund="In der Projektdatei ist weder eine Datenbank noch ein Website-Ordner konfiguriert" ;;
+    esac
+    if [ -n "$nichts_grund" ]; then
+        echo "FEHLER: Nichts zu sichern. $nichts_grund." | tee -a "$log_file_name" >&2
+        project_errors+=("Nichts zu sichern: $nichts_grund")
+        project_status="fehler"
+        project_exitcode=2
+    fi
+
     # Datenbanken sichern (beliebig viele), nur wenn Umfang alles oder db
     print_backup_step "Schritt 2: Datenbank-Sicherung" "$log_file_name"
     if [ "$run_scope" == "alles" ] || [ "$run_scope" == "db" ]; then
@@ -5803,7 +5915,7 @@ function run_backup_for_project() {
                     zip_files_status=$?
                 fi
 
-                if [ "$zip_files_status" -eq 0 ] || [ "$zip_files_status" -eq 12 ]; then
+                if [ "$zip_files_status" -eq 0 ]; then
                     echo "erledigt: $zip_target" | tee -a "$log_file_name"
 
                     # Vorheriges Backup für Größenvergleich ermitteln
@@ -5841,10 +5953,27 @@ function run_backup_for_project() {
                         fi
                     fi
                 else
-                    echo "Warnung: zip beendete mit Exit-Code $zip_files_status" | tee -a "$log_file_name" >&2
-                    project_errors+=("ZIP-Erstellung für Website-Dateien fehlgeschlagen (Exit-Code: $zip_files_status)")
+                    # 12 = zip hatte nichts zu tun (Ordner leer oder alles ausgeschlossen), 18 = Dateien nicht lesbar.
+                    # In keinem Fall liegt ein vollständiges Archiv vor.
+                    local zip_grund="Exit-Code: $zip_files_status"
+                    [ "$zip_files_status" -eq 12 ] && zip_grund="keine Dateien zum Sichern gefunden, Exit-Code: 12"
+                    [ "$zip_files_status" -eq 18 ] && zip_grund="einzelne Dateien waren nicht lesbar, Exit-Code: 18"
+                    echo "Fehler: zip beendete mit Exit-Code $zip_files_status ($zip_grund)" | tee -a "$log_file_name" >&2
+                    project_errors+=("ZIP-Erstellung für Website-Dateien fehlgeschlagen ($zip_grund)")
                     project_status="fehler"
                     project_exitcode=2
+                    # Ein halbes Archiv darf nicht wie ein Backup aussehen: weder für die Aufbewahrung noch für die Übertragung.
+                    if [ -f "$zip_target" ]; then
+                        if mark_backup_file_defect "$zip_target" "$log_file_name"; then
+                            created_files_paths+=("$MARKED_DEFECT_FILE")
+                        else
+                            created_files_paths+=("$zip_target")
+                        fi
+                        created_files_types+=("files")
+                        created_files_dbnames+=("")
+                        created_files_bytes+=("$(get_file_size_bytes "${MARKED_DEFECT_FILE:-$zip_target}")")
+                        created_files_verified+=("false")
+                    fi
                 fi
                 echo | tee -a "$log_file_name"
             fi
@@ -5882,6 +6011,7 @@ function run_backup_for_project() {
         else
           transmitted=''
           transmitted_ok='false'
+          uebertragung_gescheitert='true'
           echo "Fehler bei der rsync-Synchronisation (Status: $rsync_status)" | tee -a "$log_file_name" >&2
           project_warnings+=("rsync-Übertragung fehlgeschlagen (Status: $rsync_status)")
           [ "$project_exitcode" -lt 1 ] && project_exitcode=1
@@ -5971,6 +6101,7 @@ function run_backup_for_project() {
         else
           transmitted=''
           transmitted_ok='false'
+          uebertragung_gescheitert='true'
           echo "Fehler bei der sftp-Übertragung (Status: $sftp_status)" | tee -a "$log_file_name" >&2
           project_warnings+=("sftp-Übertragung fehlgeschlagen (Status: $sftp_status)")
           [ "$project_exitcode" -lt 1 ] && project_exitcode=1
@@ -5986,6 +6117,14 @@ function run_backup_for_project() {
         # batch file löschen
         rm -f "$sftp_batchfile"
         echo | tee -a "$log_file_name"
+    fi
+
+    # Sind zwei Ziele eingerichtet (rsync und sftp), gilt die Übertragung nur als gelungen, wenn beide gelungen
+    # sind. Sonst würde ein gelungenes sftp ein gescheitertes rsync überdecken, und die lokalen Backups
+    # würden gelöscht, obwohl ein Ziel sie nicht hat.
+    if [ "$uebertragung_gescheitert" = "true" ]; then
+        transmitted=''
+        transmitted_ok='false'
     fi
 
     # Dateien löschen, wenn erfolgreich übermittelt wurde (Prüfung lief vorher)
@@ -6049,7 +6188,12 @@ function run_backup_for_project() {
         fi
 
         # 2. Remote Bereinigung (falls konfiguriert und RETENTION_REMOTE != 'no')
-        if [ -n "$sftp_host" ] || [ -n "$rsync_host" ]; then
+        if { [ -n "$sftp_host" ] || [ -n "$rsync_host" ]; } && [ "$transmitted_ok" != "true" ]; then
+            # Ist das neue Backup nicht angekommen, wird auf dem Zielserver nichts gelöscht: Sonst verschwänden dort
+            # alte Sätze, ohne dass ein neuer dazugekommen ist.
+            echo "Sicherheitshinweis: Übertragung in diesem Lauf nicht gelungen - Aufbewahrungsbereinigung auf dem Zielserver wird übersprungen." | tee -a "$log_file_name"
+            echo | tee -a "$log_file_name"
+        elif [ -n "$sftp_host" ] || [ -n "$rsync_host" ]; then
             echo "Aufbewahrungsbereinigung (Retention: Modus '$ret_mode') für entfernte Backups ausführen ..." | tee -a "$log_file_name"
             if ! apply_retention_remote "$project_env_file" "false" "$log_file_name" "true"; then
                 project_warnings+=("Remote-Aufbewahrungsbereinigung fehlgeschlagen: $RETENTION_REMOTE_ERROR")
@@ -6147,8 +6291,15 @@ function run_backup_for_project() {
 }
 EOF
 )
-    echo "$current_project_json" > "$status_file"
-    chmod 600 "$status_file" 2>/dev/null || true
+    # Erst vollständig in eine Nachbardatei schreiben, dann umbenennen: Wer die Statusdatei liest, sieht nie eine
+    # halbe, und ein Abbruch mittendrin lässt die vorige stehen.
+    local status_tmp="${status_file}.tmp.$$"
+    if ( umask 077; printf '%s\n' "$current_project_json" > "$status_tmp" ) 2>/dev/null && mv -f "$status_tmp" "$status_file" 2>/dev/null; then
+        chmod 600 "$status_file" 2>/dev/null || true
+    else
+        rm -f "$status_tmp" 2>/dev/null
+        echo "Warnung: Statusdatei '$status_file' konnte nicht geschrieben werden." | tee -a "$log_file_name" >&2
+    fi
 
     all_project_json_results+=("$current_project_json")
 

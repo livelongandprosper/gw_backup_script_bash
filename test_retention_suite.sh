@@ -12,6 +12,14 @@ TEST_TMP="$(mktemp -d /tmp/backup_retention_test.XXXXXX)"
 trap 'rm -rf "$TEST_TMP"' EXIT
 
 # Hilfsfunktion zum Erstellen synthetischer Backup-Sätze
+# Legt Dateien mit etwas Inhalt an. Eine Datei mit 0 Bytes zählt nicht als Backup (siehe Test 20).
+inhalt() {
+    local f
+    for f in "$@"; do
+        printf 'x' > "$f"
+    done
+}
+
 create_synthetic_set() {
     local dir="$1"
     local basis="$2"
@@ -21,10 +29,10 @@ create_synthetic_set() {
 
     mkdir -p "$dir"
     if [ "$has_db" = "1" ]; then
-        touch "$dir/${basis}_${ts}_maindb.sql.zip"
+        inhalt "$dir/${basis}_${ts}_maindb.sql.zip"
     fi
     if [ "$has_files" = "1" ]; then
-        touch "$dir/${basis}_${ts}_files.zip"
+        inhalt "$dir/${basis}_${ts}_files.zip"
     fi
 }
 
@@ -152,7 +160,7 @@ EOF
 # 1. Neuer vollständiger Satz heute (beide Datenbanken + Dateien)
 ts_today="$(date "+%Y-%m-%d_03-00-00")"
 create_synthetic_set "$T3_DIR/proj3" "proj3" "$ts_today" 1 1
-touch "$T3_DIR/proj3/proj3_${ts_today}_zweitdb.sql.zip"
+inhalt "$T3_DIR/proj3/proj3_${ts_today}_zweitdb.sql.zip"
 
 # 2. Unvollständiger Satz vor 2 Tagen (zweite Datenbank fehlt) -> muss behalten werden
 ts_recent="$(date -r $((now_epoch - 2 * 86400)) "+%Y-%m-%d_03-00-00" 2>/dev/null || date -d "@$((now_epoch - 2 * 86400))" "+%Y-%m-%d_03-00-00" 2>/dev/null)"
@@ -180,7 +188,7 @@ echo -n "[Test 4] Schutz fremder Dateien und Verzeichnisse ... "
 touch "$T3_DIR/proj3/.htaccess"
 touch "$T3_DIR/proj3/custom.sh"
 touch "$T3_DIR/proj3/andere_datei.txt"
-touch "$T3_DIR/proj3/fremdprojekt_2020-01-01_03-00-00_files.zip"
+inhalt "$T3_DIR/proj3/fremdprojekt_2020-01-01_03-00-00_files.zip"
 
 (
     cd "$T3_DIR"
@@ -237,7 +245,8 @@ KEEP_MIN_SETS=1
 EOF
 
 mkdir -p "$T5_DIR/proj5b"
-ts_new="2026-11-26_03-00-00"
+# Kein festes Datum: Der „neue“ Satz ist immer von gestern, sonst fällt er irgendwann selbst aus der Frist.
+ts_new="$(date -r $((now_epoch - 86400)) "+%Y-%m-%d_03-00-00" 2>/dev/null || date -d "@$((now_epoch - 86400))" "+%Y-%m-%d_03-00-00" 2>/dev/null)"
 ts_old_20d="$(date -r $((now_epoch - 20 * 86400)) "+%Y-%m-%d_03-00-00" 2>/dev/null || date -d "@$((now_epoch - 20 * 86400))" "+%Y-%m-%d_03-00-00" 2>/dev/null)"
 create_synthetic_set "$T5_DIR/proj5b" "proj5b" "$ts_new" 1 1
 create_synthetic_set "$T5_DIR/proj5b" "proj5b" "$ts_old_20d" 1 1
@@ -477,9 +486,13 @@ done
 ts_only_full="$(ts_days_ago 500)"
 create_synthetic_set "$T11_DIR/proj11" "proj11" "$ts_only_full" 1 1
 create_synthetic_set "$T11_DIR/proj11" "proj11" "$(ts_days_ago 520)" 1 1
+create_synthetic_set "$T11_DIR/proj11" "proj11" "$(ts_days_ago 540)" 1 1
+create_synthetic_set "$T11_DIR/proj11" "proj11" "$(ts_days_ago 560)" 1 1
 apply_local "$T11_DIR" "proj11"
-[ -f "$T11_DIR/proj11/proj11_${ts_only_full}_files.zip" ] || { echo "FAILED: Das einzige (jüngste) Datei-Archiv wurde gelöscht!"; exit 1; }
-[ ! -f "$T11_DIR/proj11/proj11_$(ts_days_ago 520)_files.zip" ] || { echo "FAILED: Älteres, überzähliges Datei-Archiv (520 Tage) wurde nicht gelöscht!"; exit 1; }
+[ -f "$T11_DIR/proj11/proj11_${ts_only_full}_files.zip" ] || { echo "FAILED: Das jüngste Datei-Archiv wurde gelöscht!"; exit 1; }
+# Mindestbestand (KEEP_MIN_SETS=3) gilt je Sicherungsart: Die drei jüngsten Datei-Archive bleiben, das vierte geht.
+[ -f "$T11_DIR/proj11/proj11_$(ts_days_ago 520)_files.zip" ] && [ -f "$T11_DIR/proj11/proj11_$(ts_days_ago 540)_files.zip" ] || { echo "FAILED: Datei-Archive innerhalb des Mindestbestands wurden gelöscht!"; exit 1; }
+[ ! -f "$T11_DIR/proj11/proj11_$(ts_days_ago 560)_files.zip" ] || { echo "FAILED: Überzähliges Datei-Archiv (560 Tage) wurde nicht gelöscht!"; exit 1; }
 echo "OK"
 
 # -------------------------------------------------------------
@@ -615,10 +628,10 @@ echo -n "[Test 16] Behandlung von .defekt-Dateien ... "
 T16_DIR="$TEST_TMP/t16_project"
 staffel_env "$T16_DIR" "proj16" "KEEP_MIN_SETS=1"
 create_synthetic_set "$T16_DIR/proj16" "proj16" "$(ts_days_ago 0)" 1 1
-touch "$T16_DIR/proj16/proj16_$(ts_days_ago 2)_files.zip.defekt"
-touch "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_files.zip.defekt"
-touch "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_maindb.sql.zip.defekt"
-touch "$T16_DIR/proj16/fremd_$(ts_days_ago 10)_files.zip.defekt"
+inhalt "$T16_DIR/proj16/proj16_$(ts_days_ago 2)_files.zip.defekt"
+inhalt "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_files.zip.defekt"
+inhalt "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_maindb.sql.zip.defekt"
+inhalt "$T16_DIR/proj16/fremd_$(ts_days_ago 10)_files.zip.defekt"
 dry16="$(dry_run "$T16_DIR" "proj16")"
 [ "$(grep -c '^lokal ' <<< "$dry16" || true)" = "1" ] || { echo "FAILED: .defekt-Dateien zählen in der Vorschau als Satz!"; exit 1; }
 [ -f "$T16_DIR/proj16/proj16_$(ts_days_ago 10)_files.zip.defekt" ] || { echo "FAILED: Dry-Run hat eine .defekt-Datei gelöscht!"; exit 1; }
@@ -674,12 +687,80 @@ echo "OK"
 echo -n "[Test 19] Datenbankname mit Leerzeichen ... "
 T19_DIR="$TEST_TMP/t19_project"
 staffel_env "$T19_DIR" "proj19" "DB_1_NAME='meine db'" "RETENTION_MODE='tage'" "KEEP_DAILY_DAYS=14" "KEEP_MIN_SETS=1"
-touch "$T19_DIR/proj19/proj19_$(ts_days_ago 1)_meine db.sql.zip" "$T19_DIR/proj19/proj19_$(ts_days_ago 1)_files.zip"
-touch "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_meine db.sql.zip" "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_files.zip"
+inhalt "$T19_DIR/proj19/proj19_$(ts_days_ago 1)_meine db.sql.zip" "$T19_DIR/proj19/proj19_$(ts_days_ago 1)_files.zip"
+inhalt "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_meine db.sql.zip" "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_files.zip"
 apply_local "$T19_DIR" "proj19"
 [ -f "$T19_DIR/proj19/proj19_$(ts_days_ago 1)_meine db.sql.zip" ] || { echo "FAILED: Neuer Dump mit Leerzeichen im Namen wurde gelöscht!"; exit 1; }
 [ ! -f "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_meine db.sql.zip" ] || { echo "FAILED: Alter Dump mit Leerzeichen im Namen wurde nicht gelöscht!"; exit 1; }
 [ ! -f "$T19_DIR/proj19/proj19_$(ts_days_ago 30)_files.zip" ] || { echo "FAILED: Altes Datei-Archiv wurde nicht gelöscht!"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 20: Leere Dateien sind kein Backup
+# -------------------------------------------------------------
+echo -n "[Test 20] Leere Backup-Datei zählt nicht als Satz ... "
+T20_DIR="$TEST_TMP/t20_project"
+mkdir -p "$T20_DIR/proj20" "$T20_DIR/log" "$T20_DIR/status"
+staffel_env "$T20_DIR" "proj20" "RETENTION_MODE='tage'" "KEEP_DAILY_DAYS=14" "KEEP_MIN_SETS=1"
+# Der jüngste "Satz" besteht aus leeren Dateien (z. B. Platte war voll), der ältere ist in Ordnung
+: > "$T20_DIR/proj20/proj20_$(ts_days_ago 1)_maindb.sql.zip"
+: > "$T20_DIR/proj20/proj20_$(ts_days_ago 1)_files.zip"
+inhalt "$T20_DIR/proj20/proj20_$(ts_days_ago 20)_maindb.sql.zip" "$T20_DIR/proj20/proj20_$(ts_days_ago 20)_files.zip"
+apply_local "$T20_DIR" "proj20"
+[ -f "$T20_DIR/proj20/proj20_$(ts_days_ago 20)_maindb.sql.zip" ] || { echo "FAILED: Der letzte brauchbare Dump wurde gelöscht, übrig ist nur eine leere Datei!"; exit 1; }
+[ -f "$T20_DIR/proj20/proj20_$(ts_days_ago 20)_files.zip" ] || { echo "FAILED: Das letzte brauchbare Datei-Archiv wurde gelöscht!"; exit 1; }
+(
+    cd "$T20_DIR"
+    source "$MAIN_SCRIPT" --source-only
+    RAW_FILES=("proj20_2026-01-02_03-00-00_maindb.sql.zip" "proj20_2026-01-02_03-00-00_files.zip" "proj20_2026-01-01_03-00-00_maindb.sql.zip" "proj20_2026-01-01_03-00-00_files.zip")
+    RAW_SIZES=("0" "500" "?" "?")
+    group_backup_sets "proj20" "true" "maindb"
+    [ "${SET_IS_COMPLETE[0]}" = "0" ] || { echo "FAILED: Satz mit leerem Dump gilt als vollständig!"; exit 1; }
+    [[ "${SET_SCOPE_DESC[0]}" == *"leer:"* ]] || { echo "FAILED: Grund 'leer' fehlt: ${SET_SCOPE_DESC[0]}"; exit 1; }
+    [ "${SET_IS_COMPLETE[1]}" = "1" ] || { echo "FAILED: Satz mit unbekannter Größe (Zielserver) gilt als unvollständig!"; exit 1; }
+) || exit 1
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 21: Mindestbestand je Sicherungsart
+# -------------------------------------------------------------
+echo -n "[Test 21] Mindestbestand getrennt für Datenbank und Dateien ... "
+T21_DIR="$TEST_TMP/t21_project"
+mkdir -p "$T21_DIR/proj21" "$T21_DIR/log" "$T21_DIR/status"
+staffel_env "$T21_DIR" "proj21" "RETENTION_MODE='tage'" "KEEP_DAILY_DAYS=14" "KEEP_MIN_SETS=2"
+# Alle Sätze sind älter als die Frist. Drei Nur-Datenbank-Sätze, zwei Nur-Datei-Sätze.
+for t in 20 21 22; do inhalt "$T21_DIR/proj21/proj21_$(ts_days_ago $t)_maindb.sql.zip"; done
+for t in 30 40; do inhalt "$T21_DIR/proj21/proj21_$(ts_days_ago $t)_files.zip"; done
+apply_local "$T21_DIR" "proj21"
+[ -f "$T21_DIR/proj21/proj21_$(ts_days_ago 20)_maindb.sql.zip" ] && [ -f "$T21_DIR/proj21/proj21_$(ts_days_ago 21)_maindb.sql.zip" ] || { echo "FAILED: Die zwei jüngsten Dumps sind nicht mehr da!"; exit 1; }
+[ ! -f "$T21_DIR/proj21/proj21_$(ts_days_ago 22)_maindb.sql.zip" ] || { echo "FAILED: Der dritte Dump wurde nicht gelöscht!"; exit 1; }
+[ -f "$T21_DIR/proj21/proj21_$(ts_days_ago 30)_files.zip" ] && [ -f "$T21_DIR/proj21/proj21_$(ts_days_ago 40)_files.zip" ] || { echo "FAILED: Von zwei Datei-Archiven blieb nur eines, obwohl KEEP_MIN_SETS=2 gilt!"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 22: Umstellung auf Staffel lässt die Projektdatei bei einem Fehler unverändert
+# -------------------------------------------------------------
+echo -n "[Test 22] Umstellung auf Staffel: Fehler lässt .env unverändert ... "
+T22_DIR="$TEST_TMP/t22_project"
+mkdir -p "$T22_DIR"
+printf "PROJECT_NAME='p22'\nPROJEKT_BASIS_DATEINAME='p22'\nRETENTION_MODE='tage'\nKEEP_DAILY_DAYS=14\nDB_1_NAME='ein \"wert\n" > "$T22_DIR/.env.kaputt"
+vorher="$(cat "$T22_DIR/.env.kaputt")"
+(
+    cd "$T22_DIR"
+    source "$MAIN_SCRIPT" --source-only
+    convert_project_env_to_staffel "$T22_DIR/.env.kaputt" 2>/dev/null && { echo "FAILED: Umstellung einer fehlerhaften Projektdatei meldet Erfolg!"; exit 1; }
+    exit 0
+) || exit 1
+[ "$vorher" = "$(cat "$T22_DIR/.env.kaputt")" ] || { echo "FAILED: Fehlerhafte Projektdatei wurde verändert!"; exit 1; }
+ls "$T22_DIR"/.env.kaputt.tmp.* >/dev/null 2>&1 && { echo "FAILED: Temporäre Datei blieb liegen!"; exit 1; }
+printf "PROJECT_NAME='p22'\nPROJEKT_BASIS_DATEINAME='p22'\nRETENTION_MODE='tage'\nKEEP_DAILY_DAYS=14\nDB_COUNT='1'\nDB_1_NAME='maindb'\n" > "$T22_DIR/.env.gut"
+(
+    cd "$T22_DIR"
+    source "$MAIN_SCRIPT" --source-only
+    convert_project_env_to_staffel "$T22_DIR/.env.gut" || { echo "FAILED: Umstellung einer gültigen Projektdatei scheitert!"; exit 1; }
+) || exit 1
+grep -q "^RETENTION_MODE='staffel'$" "$T22_DIR/.env.gut" && grep -q "^DB_1_NAME='maindb'$" "$T22_DIR/.env.gut" && grep -q "^KEEP_DAILY_DAYS=14$" "$T22_DIR/.env.gut" || { echo "FAILED: Umgestellte Projektdatei ist unvollständig!"; cat "$T22_DIR/.env.gut"; exit 1; }
+[ "$(grep -c '^RETENTION_MODE=' "$T22_DIR/.env.gut")" = "1" ] || { echo "FAILED: RETENTION_MODE steht doppelt in der Datei!"; exit 1; }
 echo "OK"
 
 echo "======================================"

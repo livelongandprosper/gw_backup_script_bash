@@ -2353,10 +2353,12 @@ t_rsync_scheitert_sftp_gelingt() {
         echo "KEEP_DAILY_DAYS=14"
         echo "KEEP_MIN_SETS=1"
         echo "DELETE_IF_TRANSMITTED='true'"
-        # rsync-Ziel, das es nicht gibt (auch der Elternordner fehlt): rsync scheitert, SFTP gelingt
-        rsync_env_lines "$dir/gibt/es/nicht/ziel"
+        # rsync-Ziel unterhalb einer Datei: Das kann kein rsync anlegen (openrsync auf macOS legt fehlende
+        # Elternordner an, ein fehlender Ordner allein lässt es also nicht scheitern). rsync scheitert, SFTP gelingt.
+        rsync_env_lines "$dir/eine_datei/ziel"
         sftp_env_lines "$dir/remote_sftp"
     } | write_env "$dir" "zz"
+    echo "keine Ordner" > "$dir/eine_datei"
     old_ts="$(ts_days_ago 40)"
     echo "alt" > "$dir/remote_sftp/zz_${old_ts}_files.zip"
     rc=0; out="$(run_script "$dir" --project=zz --scope=dateien 2>&1)" || rc=$?

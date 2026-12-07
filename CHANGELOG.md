@@ -7,6 +7,22 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [2.7.1] - 2026-12-07
+
+Zwei Fehlschläge der Testsuite auf macOS (Gregors Lauf vom 07.12.2026).
+
+### Behoben
+- **`--restore` legt den entpackten Dump immer unter `TMPDIR` an** (`mktemp -d` mit fester Vorlage). Ohne Vorlage
+  landete er auf macOS nicht im erwarteten Ordner; der neue Abbruch-Test fand ihn deshalb nicht.
+
+### Tests
+- „rsync scheitert, SFTP gelingt“: Das rsync-Ziel liegt jetzt unterhalb einer Datei. Ein bloß fehlender Ordner
+  ließ rsync auf macOS nicht scheitern (openrsync legt fehlende Elternordner an), der Test prüfte dort also nichts.
+- Auf macOS selbst habe ich beide Änderungen nicht laufen lassen können; bitte dort noch einmal
+  `./test_backup_suite.sh`.
+
+---
+
 ## [2.7.0] - 2026-12-07
 
 Zweites Paket aus der Prüfung durch ein drittes Modell (Funde 7, 8, 9, 23): Selbst-Aktualisierung und Wiederherstellen.

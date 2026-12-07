@@ -28,7 +28,7 @@ before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
 # (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='2.7.0'
+SCRIPT_VERSION='2.7.1'
 
 ###
 # BackupScript zum Backup von Websites
@@ -3629,7 +3629,8 @@ function run_restore_for_project() {
             echo "Error: unzip ist nicht installiert." >&2
             return 1
         fi
-        temp_extract_dir="$(mktemp -d 2>/dev/null || mktemp -d -t 'restore')" || { echo "Fehler: Temporärer Ordner konnte nicht angelegt werden." >&2; return 1; }
+        # Mit fester Vorlage: Ohne Vorlage legt macOS den Ordner nicht immer unter TMPDIR an.
+        temp_extract_dir="$(mktemp -d "${TMPDIR:-/tmp}/backup_restore.XXXXXX")" || { echo "Fehler: Temporärer Ordner konnte nicht angelegt werden." >&2; return 1; }
         # Der entpackte Dump enthält alle Daten unverschlüsselt: bei jedem Ende löschen, auch nach Strg+C
         register_temp_dir "$temp_extract_dir"
         if ! unzip -q "$backup_file_to_restore" -d "$temp_extract_dir"; then

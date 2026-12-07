@@ -280,6 +280,11 @@ beim Einspielen Befehle auf dem eigenen Rechner ausführt. Kennt der Client den 
 immer mit `--sandbox`. Kennt er ihn nicht (MySQL, ältere MariaDB), wird genau diese Zeile übersprungen und, soweit
 vorhanden, `--binary-mode` als Ersatzschutz gesetzt. Der Dump selbst bleibt unverändert.
 
+Eingespielt wird nur ein vollständiger Dump: Scheitert das Entpacken oder fehlt am Ende `-- Dump completed`, bricht
+`--restore` vor dem Import ab. Importiert wird mit `utf8mb4`. Ein entpacktes Archiv liegt nur während des Imports im
+temporären Ordner und wird bei jedem Ende gelöscht, auch nach Strg+C. Bricht der Import selbst mittendrin ab, kann
+die Datenbank teilweise überschrieben sein; dann dasselbe Backup nach Behebung der Ursache erneut einspielen.
+
 ### Größe des Datenordners anzeigen ###
 Beim Einrichten eines Projekts (Setup-Assistent) wird nach dem Website-Ordner
 gefragt, der gesichert werden soll. Existiert dieser Ordner bereits, kann
@@ -352,8 +357,10 @@ Das Skript ist so konzipiert, dass es sowohl **außerhalb des Webroots** (empfoh
 - Installiert werden ausschließlich **getaggte** Versionen (`vX.Y.Z`) aus dem öffentlichen GitHub-Repository, nie der Stand von `main`.
 - Aktualisiert wird nur auf ausdrücklichen Aufruf. Im Cronjob wird weder geprüft noch aktualisiert; bei manuellem Aufruf im Terminal erscheint lediglich ein Hinweis auf eine neuere Version.
 - `backup_full_db_files_zip.sh` und (falls vorhanden) `update_wp.sh` werden gemeinsam ersetzt. Konfigurationen (`.env.*`, `.update.*`, `.gotenberg`) bleiben unberührt.
-- Jede Datei wird vor dem Austausch geprüft (`bash -n`, Versionsnummer passt zum Tag, Probelauf). Die bisherige Version liegt danach in `.vorversion/`.
-- In einem Git-Arbeitsverzeichnis und während eines laufenden Backups wird nicht aktualisiert.
+- Jede Datei wird vor dem Austausch geprüft (`bash -n`, Versionsnummer passt zum Tag). Erst nach der Zustimmung (oder `--yes`) wird die neue Version einmal zur Probe gestartet (`--help`); bei „Nein“ läuft nichts von ihr. Die bisherige Version liegt danach in `.vorversion/`.
+- Abgerufen wird nur über `https://` (auch bei Weiterleitungen). Eine Signaturprüfung gibt es nicht: Vertraut wird GitHub und dem Tag.
+- Scheitert der Austausch mittendrin, werden schon ersetzte Dateien sofort zurückgeholt; beide Skripte haben immer denselben Stand.
+- In einem Git-Arbeitsverzeichnis und während eines laufenden Backups wird nicht aktualisiert. Die Aktualisierung hat eine eigene Sperre (`.self_update.lock`): Ein Backup, das währenddessen startet, wartet bis zu 120 Sekunden und wird danach übersprungen (Exit-Code 2).
 
 **Eine Version veröffentlichen** (erst dann sehen die Server sie):
 

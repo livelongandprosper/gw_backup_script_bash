@@ -28,7 +28,7 @@ before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
 # (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='2.6.1'
+SCRIPT_VERSION='2.7.0'
 
 ###
 # BackupScript zum Backup von Websites
@@ -577,10 +577,16 @@ function sftp_list_remote_files() {
 
 # Temporäre Dateien und Projekt-Sperren, die beim Beenden (auch bei Abbruch) aufgeräumt werden
 BACKUP_TEMP_FILES=()
+BACKUP_TEMP_DIRS=()
 BACKUP_ACTIVE_LOCKS=()
 
 function register_temp_file() {
     BACKUP_TEMP_FILES+=("$1")
+}
+
+# Ordner, die beim Beenden des Skripts samt Inhalt gelöscht werden (z. B. ein entpackter Dump beim Wiederherstellen)
+function register_temp_dir() {
+    BACKUP_TEMP_DIRS+=("$1")
 }
 
 # Sperrt ein Projekt gegen parallele Läufe (z. B. Cronjob + manueller Start oder überlappende Cron-Läufe).
@@ -611,6 +617,36 @@ function acquire_project_lock() {
     return 1
 }
 
+# Sperre der Selbst-Aktualisierung (ein Ordner, atomar per mkdir, mit PID wie die Projektsperren)
+SELF_UPDATE_LOCK_DIRNAME=".self_update.lock"
+
+# Rückgabewert 0, wenn gerade ein lebender Prozess die Skripte aktualisiert
+function self_update_lock_active() {
+    local lock_dir="$basename/$SELF_UPDATE_LOCK_DIRNAME"
+    [ -d "$lock_dir" ] || return 1
+    local lock_pid=""
+    lock_pid="$(cat "$lock_dir/pid.lock" 2>/dev/null || true)"
+    [[ "$lock_pid" =~ ^[0-9]+$ ]] && [ "$lock_pid" != "$$" ] && kill -0 "$lock_pid" 2>/dev/null
+}
+
+# Übernimmt die Sperre der Selbst-Aktualisierung. Rückgabewert: 0 = erhalten, 1 = läuft schon
+function acquire_self_update_lock() {
+    local lock_dir="$basename/$SELF_UPDATE_LOCK_DIRNAME"
+    local attempt
+    for attempt in 1 2; do
+        if mkdir "$lock_dir" 2>/dev/null; then
+            echo "$$" > "$lock_dir/pid.lock"
+            BACKUP_ACTIVE_LOCKS+=("$lock_dir")
+            return 0
+        fi
+        self_update_lock_active && return 1
+        # Verwaiste Sperre (Prozess gibt es nicht mehr) entfernen und erneut versuchen
+        rm -f "$lock_dir/pid.lock" 2>/dev/null
+        rmdir "$lock_dir" 2>/dev/null || true
+    done
+    return 1
+}
+
 function release_project_lock() {
     local basis="$1"
     local lock_dir="$basename/.${basis}.backup.lock"
@@ -633,11 +669,15 @@ function cleanup_on_exit() {
     for item in ${BACKUP_TEMP_FILES[@]+"${BACKUP_TEMP_FILES[@]}"}; do
         [ -n "$item" ] && rm -f "$item" 2>/dev/null
     done
+    for item in ${BACKUP_TEMP_DIRS[@]+"${BACKUP_TEMP_DIRS[@]}"}; do
+        [ -n "$item" ] && [ "$item" != "/" ] && rm -rf "$item" 2>/dev/null
+    done
     for item in ${BACKUP_ACTIVE_LOCKS[@]+"${BACKUP_ACTIVE_LOCKS[@]}"}; do
         rm -f "$item/pid.lock" 2>/dev/null
         rmdir "$item" 2>/dev/null || true
     done
     BACKUP_TEMP_FILES=()
+    BACKUP_TEMP_DIRS=()
     BACKUP_ACTIVE_LOCKS=()
 }
 
@@ -3589,14 +3629,28 @@ function run_restore_for_project() {
             echo "Error: unzip ist nicht installiert." >&2
             return 1
         fi
-        temp_extract_dir="$(mktemp -d)"
-        unzip -q "$backup_file_to_restore" -d "$temp_extract_dir"
+        temp_extract_dir="$(mktemp -d 2>/dev/null || mktemp -d -t 'restore')" || { echo "Fehler: Temporärer Ordner konnte nicht angelegt werden." >&2; return 1; }
+        # Der entpackte Dump enthält alle Daten unverschlüsselt: bei jedem Ende löschen, auch nach Strg+C
+        register_temp_dir "$temp_extract_dir"
+        if ! unzip -q "$backup_file_to_restore" -d "$temp_extract_dir"; then
+            echo "Fehler: Das Archiv ließ sich nicht vollständig entpacken (defekt oder Platte voll). Es wird nichts eingespielt." >&2
+            rm -rf "$temp_extract_dir"
+            return 1
+        fi
         sql_file_to_import="$(find "$temp_extract_dir" -name '*.sql' -type f | head -n 1)"
         if [ -z "$sql_file_to_import" ]; then
             echo "Keine .sql-Datei im Zip-Archiv gefunden." >&2
             rm -rf "$temp_extract_dir"
             return 1
         fi
+    fi
+
+    # Ein abgeschnittener Dump würde die Datenbank nur zur Hälfte überschreiben. mysqldump und der PHP-Dumper
+    # schreiben am Ende „-- Dump completed“.
+    if [ ! -s "$sql_file_to_import" ] || ! tail -n 5 "$sql_file_to_import" 2>/dev/null | grep -q -- '-- Dump completed'; then
+        echo "Fehler: Der Dump ist leer oder unvollständig (am Ende fehlt '-- Dump completed'). Es wird nichts eingespielt." >&2
+        [ -n "$temp_extract_dir" ] && rm -rf "$temp_extract_dir"
+        return 1
     fi
 
     echo
@@ -3622,7 +3676,8 @@ function run_restore_for_project() {
     # Neuere mariadb-dump-Versionen beginnen den Dump mit einer Sandbox-Zeile ("/*M!999999\- enable the sandbox mode */").
     # Sie verhindert, dass ein manipulierter Dump beim Einspielen Befehle auf diesem Rechner ausführt.
     # Clients, die sie nicht kennen (MySQL, ältere MariaDB), brechen daran mit "Unknown command '\-'" ab.
-    local import_opts=()
+    # Zeichensatz wie beim Sichern (die Dumps werden mit utf8mb4 geschrieben), unabhängig von der Einstellung des Servers
+    local import_opts=("--default-character-set=utf8mb4")
     local sandbox_zeile_entfernen="false"
     if "$mysql_client_bin" --no-defaults --sandbox --help >/dev/null 2>&1; then
         # Der Client kennt den Sandbox-Modus: immer einschalten, auch für Dumps ohne diese Zeile
@@ -3659,6 +3714,9 @@ function run_restore_for_project() {
         echo "Datenbank '$restore_db_name' wurde erfolgreich wiederhergestellt."
     else
         echo "Fehler beim Wiederherstellen der Datenbank '$restore_db_name'." >&2
+        echo "ACHTUNG: Der Import ist mittendrin abgebrochen. Die Datenbank kann jetzt teilweise überschrieben sein" >&2
+        echo "  (Tabellen bis zur Fehlerstelle aus dem Backup, der Rest im alten Stand). Ursache im Text oben beheben und" >&2
+        echo "  dasselbe Backup erneut einspielen; die Website bis dahin nicht benutzen lassen." >&2
     fi
 
     return $restore_result
@@ -5681,6 +5739,22 @@ function run_backup_for_project() {
         [ "${overall_exitcode:-0}" -lt 2 ] && overall_exitcode=2
         return 2
     fi
+    # Läuft gerade eine Selbst-Aktualisierung, kurz warten (sie dauert Sekunden). Die Projektsperre steht schon, eine
+    # danach startende Aktualisierung sieht sie und bricht ab. Läuft sie nach zwei Minuten noch, wird übersprungen.
+    if self_update_lock_active; then
+        echo "Hinweis: Die Skripte werden gerade aktualisiert. Warte bis zu ${BACKUP_SELF_UPDATE_WAIT_S:-120} Sekunden ..." >&2
+        local su_wait=0
+        while self_update_lock_active && [ "$su_wait" -lt "${BACKUP_SELF_UPDATE_WAIT_S:-120}" ]; do
+            sleep 2
+            su_wait=$((su_wait + 2))
+        done
+        if self_update_lock_active; then
+            echo "FEHLER: Die Aktualisierung der Skripte läuft noch. Backup für Projekt '$project_name' übersprungen." >&2
+            release_project_lock "$projekt_basis_dateiname"
+            [ "${overall_exitcode:-0}" -lt 2 ] && overall_exitcode=2
+            return 2
+        fi
+    fi
 
     # Umfang für diesen Lauf bestimmen: CLI-Parameter > gespeicherter Standard > interaktive Abfrage > alles
     local run_scope="$cli_scope"
@@ -6405,15 +6479,22 @@ SELF_UPDATE_FILES=("backup_full_db_files_zip.sh" "update_wp.sh")
 SELF_UPDATE_BACKUP_DIRNAME=".vorversion"
 
 # Lädt eine URL in eine Datei (curl bevorzugt, wget als Ersatz). Parameter: url zieldatei [timeout_s]
+# Nur https:// (auch bei Weiterleitungen) oder eine lokale Datei (file://, für Tests und eigene Spiegel).
+# Rückgabewert 3: Adresse nicht erlaubt.
 function http_fetch_to_file() {
     local url="$1"
     local out_file="$2"
     local timeout_s="${3:-30}"
+    case "$url" in
+        https://*|file://*) ;;
+        *) echo "  [FEHLER] Adresse nicht erlaubt (nur https://): $url" >&2; return 3 ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout "$timeout_s" --max-time "$timeout_s" -o "$out_file" "$url" 2>/dev/null
+        curl -fsSL --proto '=https,file' --proto-redir '=https' --connect-timeout "$timeout_s" --max-time "$timeout_s" -o "$out_file" "$url" 2>/dev/null
         return $?
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$out_file" --timeout="$timeout_s" --tries=1 "$url" 2>/dev/null
+        [[ "$url" == https://* ]] || return 3
+        wget -q --https-only -O "$out_file" --timeout="$timeout_s" --tries=1 "$url" 2>/dev/null
         return $?
     fi
     return 127
@@ -6562,10 +6643,17 @@ function validate_downloaded_script() {
             echo "  [FEHLER] $name: Versionsnummer in der Datei ('${found_version:-keine}') passt nicht zum Tag ('$expected_version')." >&2
             return 1
         fi
-        if ! bash "$file" --help >/dev/null 2>&1; then
-            echo "  [FEHLER] $name: Probelauf (--help) der neuen Version fehlgeschlagen." >&2
-            return 1
-        fi
+    fi
+    # Hier wird nichts von der neuen Datei ausgeführt: Der Probelauf folgt erst nach der Zustimmung
+    # (probe_downloaded_script), damit ein manipulierter Download bei „Nein“ nie läuft.
+    return 0
+}
+
+# Probelauf der neuen Version (--help). Läuft erst, wenn der Austausch bestätigt ist. Parameter: datei dateiname
+function probe_downloaded_script() {
+    if ! BACKUP_NO_UPDATE_CHECK=1 bash "$1" --help >/dev/null 2>&1 < /dev/null; then
+        echo "  [FEHLER] $2: Probelauf (--help) der neuen Version fehlgeschlagen." >&2
+        return 1
     fi
     return 0
 }
@@ -6593,6 +6681,12 @@ function run_self_update() {
     fi
     if [ ! -w "$basename" ] || [ ! -w "$basename/${SELF_UPDATE_FILES[0]}" ]; then
         echo "FEHLER: Skriptordner oder Skriptdatei ist nicht beschreibbar ($basename)." >&2
+        return 2
+    fi
+    # Erst die eigene Sperre, dann nach laufenden Backups sehen: Ein Backup, das danach startet, sieht die Sperre
+    # und wartet (umgekehrt sieht die Aktualisierung dessen Projektsperre).
+    if ! acquire_self_update_lock; then
+        echo "FEHLER: In diesem Ordner läuft bereits eine Aktualisierung." >&2
         return 2
     fi
     if any_backup_lock_active; then
@@ -6628,6 +6722,8 @@ function run_self_update() {
         return 2
     fi
     chmod 700 "$tmp_dir" 2>/dev/null || true
+    # Bei Abbruch (Strg+C, Fehler) räumt cleanup_on_exit den Ordner weg
+    register_temp_dir "$tmp_dir"
 
     local update_names=()
     local f_name
@@ -6683,6 +6779,13 @@ function run_self_update() {
         fi
     fi
 
+    # Probelauf erst jetzt, nach der Zustimmung (nur dieses Skript; Begleitskripte prüft bash -n)
+    if ! probe_downloaded_script "$tmp_dir/${update_names[0]}" "${update_names[0]}"; then
+        echo "FEHLER: Prüfung der neuen Version fehlgeschlagen. Es wurde nichts verändert." >&2
+        rm -rf "$tmp_dir"
+        return 2
+    fi
+
     # Bisherige Version sichern
     local keep_dir="$basename/$SELF_UPDATE_BACKUP_DIRNAME"
     ensure_webroot_protection "$keep_dir" "deny_all"
@@ -6699,14 +6802,37 @@ function run_self_update() {
 
     # Austausch (dieses Skript zuletzt, damit bei einem Fehler davor die alte Version aktiv bleibt)
     local idx
+    local replaced=()
     for ((idx=${#update_names[@]}-1; idx>=0; idx--)); do
         f_name="${update_names[$idx]}"
         chmod 700 "$tmp_dir/$f_name" 2>/dev/null || true
-        if ! mv -f "$tmp_dir/$f_name" "$basename/$f_name"; then
-            echo "FEHLER: '$f_name' konnte nicht ersetzt werden. Wiederherstellen mit: $0 --self-update-rollback" >&2
+        if [ -n "${BACKUP_TEST_FAIL_MV:-}" ] && [ "$f_name" = "$BACKUP_TEST_FAIL_MV" ]; then
+            false
+        else
+            mv -f "$tmp_dir/$f_name" "$basename/$f_name"
+        fi || {
+            echo "FEHLER: '$f_name' konnte nicht ersetzt werden." >&2
+            # Bereits ersetzte Dateien zurückholen, damit nicht zwei Versionen nebeneinander liegen
+            local back_ok="true"
+            local r_name
+            for r_name in ${replaced[@]+"${replaced[@]}"}; do
+                local back_tmp="$basename/.${r_name}.zurueck.$$"
+                if [ -f "$keep_dir/$r_name" ] && cp -p "$keep_dir/$r_name" "$back_tmp" && mv -f "$back_tmp" "$basename/$r_name"; then
+                    chmod 700 "$basename/$r_name" 2>/dev/null || true
+                else
+                    rm -f "$back_tmp" 2>/dev/null
+                    back_ok="false"
+                fi
+            done
+            if [ "$back_ok" = "true" ]; then
+                echo "Die bisherige Version $SCRIPT_VERSION ist wieder vollständig aktiv." >&2
+            else
+                echo "ACHTUNG: Zurückholen fehlgeschlagen, die Dateien haben verschiedene Stände. Wiederherstellen mit: $0 --self-update-rollback" >&2
+            fi
             rm -rf "$tmp_dir"
             return 2
-        fi
+        }
+        replaced+=("$f_name")
     done
     if [ -s "$tmp_dir/CHANGELOG.md" ] && [ -f "$basename/CHANGELOG.md" ]; then
         mv -f "$tmp_dir/CHANGELOG.md" "$basename/CHANGELOG.md" 2>/dev/null || true
@@ -6728,6 +6854,10 @@ function run_self_update_rollback() {
     echo "======================================"
     if [ ! -f "$keep_dir/${SELF_UPDATE_FILES[0]}" ]; then
         echo "FEHLER: Keine gesicherte Vorversion gefunden ($keep_dir)." >&2
+        return 2
+    fi
+    if ! acquire_self_update_lock; then
+        echo "FEHLER: In diesem Ordner läuft gerade eine Aktualisierung." >&2
         return 2
     fi
     if any_backup_lock_active; then
@@ -6770,9 +6900,14 @@ if [ "$cli_source_only" == "true" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# Ab hier räumt das Skript bei jedem Ende auf (temporäre Dateien und Ordner, eigene Sperren), auch nach Strg+C.
+# Früher standen diese Zeilen erst vor dem Backup-Lauf; Wiederherstellen und Aktualisieren liefen ohne sie.
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Self-Update / Rollback / Versionsprüfung (--self-update, --self-update-rollback, --check-update)
 if [ "$self_update_mode" == "true" ] || [ "$self_update_rollback_mode" == "true" ] || [ "$check_update_mode" == "true" ]; then
-    trap cleanup_on_exit EXIT
     SELF_UPDATE_PERFORMED="false"
     if [ "$self_update_rollback_mode" == "true" ]; then
         run_self_update_rollback

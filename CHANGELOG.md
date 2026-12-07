@@ -7,6 +7,45 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [2.7.0] - 2026-12-07
+
+Zweites Paket aus der Prüfung durch ein drittes Modell (Funde 7, 8, 9, 23): Selbst-Aktualisierung und Wiederherstellen.
+
+### Behoben
+- **Selbst-Aktualisierung startete die neue Version vor der Rückfrage** (Probelauf `--help`). Ein manipulierter
+  Download wäre also auch bei „Nein“ gelaufen. Der Probelauf folgt jetzt erst nach der Zustimmung (oder `--yes`).
+- **Nur noch https.** Versionsliste und Dateien werden nur über `https://` abgerufen, auch bei Weiterleitungen
+  (curl `--proto`, wget `--https-only`); `file://` bleibt für Tests und eigene Spiegel erlaubt. Eine
+  `http://`-Adresse (z. B. über `BACKUP_UPDATE_RAW_BASE`) wird abgelehnt.
+- **Halber Austausch.** Scheiterte das Ersetzen einer Datei mittendrin, blieben `backup_full_db_files_zip.sh` und
+  `update_wp.sh` auf verschiedenen Ständen. Jetzt werden die schon ersetzten Dateien sofort aus `.vorversion/`
+  zurückgeholt.
+- **Eigene Sperre der Aktualisierung** (`.self_update.lock`). Bisher konnte zwischen der Prüfung „läuft ein
+  Backup?“ und dem Austausch ein Backup starten. Ein Backup, das während einer Aktualisierung startet, wartet bis zu
+  120 Sekunden und wird danach mit Fehler übersprungen. Zwei Aktualisierungen gleichzeitig gehen nicht mehr.
+  `--self-update-rollback` nimmt dieselbe Sperre.
+- **Aufräumen bei Abbruch.** Die Aufräum-Routine (temporäre Dateien, Sperren) lief bisher nur beim Backup-Lauf.
+  Jetzt gilt sie ab dem Start auch für Wiederherstellen und Aktualisieren, auch nach Strg+C: Der temporäre
+  Update-Ordner und der entpackte Dump beim Wiederherstellen werden gelöscht.
+- **`--restore` prüft das Entpacken.** Ein defektes Archiv (oder volle Platte) führte bisher trotzdem zum Import
+  dessen, was entpackt war. Jetzt bricht es vor dem Import ab, ebenso bei einem Dump ohne `-- Dump completed` am
+  Ende.
+- **`--restore` importiert mit `utf8mb4`**, wie gesichert wird, statt mit dem Standard des Servers.
+- **Abbruch während des Imports** wird jetzt deutlich gemeldet: Die Datenbank kann teilweise überschrieben sein.
+
+### Nicht umgesetzt
+- Keine Signaturprüfung der Downloads. Vertraut wird GitHub (https) und dem Tag. Eine Signatur bräuchte einen
+  eigenen Schlüssel und eine Schlüsselverwaltung; das wäre eine eigene Entscheidung.
+
+### Tests
+- Neu: Probelauf erst nach Zustimmung (Markierungsdatei), http abgelehnt, zweite Aktualisierung und Backup während
+  der Aktualisierung, verwaiste Sperre, halber Austausch (über die Testvariable `BACKUP_TEST_FAIL_MV`); Restore aus
+  abgeschnittenem Archiv, Dump ohne Schluss, Abbruch per TERM an der Rückfrage (temporärer Ordner danach leer);
+  Zeichensatz beim Import. Drei der neuen Tests schlagen mit 2.6.1 fehl.
+- Nicht getestet: Abbruch per Strg+C mitten in der Aktualisierung; wget statt curl; macOS.
+
+---
+
 ## [2.6.1] - 2026-12-07
 
 Entscheidung zu Fund 1 (Events ohne das Recht EVENT): bleibt ein Hinweis, wird aber sichtbar.

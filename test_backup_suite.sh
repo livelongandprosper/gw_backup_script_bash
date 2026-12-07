@@ -1084,6 +1084,7 @@ EOF
     [ "$rrc" -eq 0 ] || { printf '%s\n' "$rout" | tail -n 12; fail "Restore mit altem Client endete mit Exit-Code $rrc"; return 1; }
     [[ "$rout" == *"Sandbox-Zeile am Anfang des Dumps wird beim Einspielen übersprungen"* ]] || { fail "Hinweis auf die übersprungene Sandbox-Zeile fehlt"; return 1; }
     grep -q -- "--binary-mode" "$dir/altbin/aufrufe.txt" || { fail "Der alte Client wurde ohne --binary-mode aufgerufen"; return 1; }
+    grep -q -- "--default-character-set=utf8mb4" "$dir/altbin/aufrufe.txt" || { fail "Restore ohne festen Zeichensatz (utf8mb4)"; return 1; }
     local after
     after="$(db_fingerprint)"
     [ "$before" = "$after" ] || { fail "Mit altem Client wiederhergestellte Datenbank weicht vom Original ab"; return 1; }
@@ -1388,6 +1389,54 @@ t_restore_ungueltige_auswahl() {
     ( cd "$dir" && printf '1\nnein\n' | bash ./backup_full_db_files_zip.sh --restore --project=rsel >/dev/null 2>&1 ) || rc=$?
     [ "$rc" -ne 0 ] || { fail "Restore ohne Bestätigung 'ja' wurde ausgeführt"; return 1; }
     [ "$before" = "$(db_fingerprint)" ] || fail "Datenbank wurde trotz ungültiger Auswahl verändert"
+}
+
+# Defektes Archiv, abgeschnittener Dump, Abbruch mitten im Restore: nie ein Import, kein entpackter Dump bleibt liegen
+t_restore_prueft_archiv_und_raeumt_auf() {
+    need_db || return $?
+    create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
+    local dir
+    dir="$(new_workdir restore_pruef)"
+    db_env_lines | write_env "$dir" "rprf"
+    run_script "$dir" --project=rprf --scope=db >/dev/null 2>&1 || { fail "Backup für Restore-Test fehlgeschlagen"; return 1; }
+    local dump_zip
+    dump_zip="$(ls "$dir"/rprf/rprf_*.sql.zip | tail -n 1)"
+    local before rc out
+    before="$(db_fingerprint)"
+    local tmpd="$dir/tmp_restore"
+    mkdir -p "$tmpd"
+
+    # 1. Archiv abgeschnitten (defekt): unzip scheitert, nichts wird eingespielt
+    local kaputt="$dir/rprf/kaputt.sql.zip"
+    head -c "$(( $(wc -c < "$dump_zip") / 2 ))" "$dump_zip" > "$kaputt"
+    rc=0; out="$( cd "$dir" && printf 'm\n%s\nja\n' "$kaputt" | TMPDIR="$tmpd" bash ./backup_full_db_files_zip.sh --restore --project=rprf 2>&1 )" || rc=$?
+    [ "$rc" -ne 0 ] || { fail "Restore aus defektem Archiv endete mit 0"; return 1; }
+    [[ "$out" == *"nicht vollständig entpacken"* || "$out" == *"unvollständig"* ]] || { printf '%s\n' "$out" | tail -n 6; fail "Keine Meldung zum defekten Archiv"; return 1; }
+    [ "$before" = "$(db_fingerprint)" ] || { fail "Defektes Archiv hat die Datenbank verändert"; return 1; }
+    [ -z "$(ls -A "$tmpd")" ] || { fail "Nach defektem Archiv blieb etwas im temporären Ordner"; return 1; }
+
+    # 2. Dump ohne Schluss (abgeschnitten, aber gültiges Archiv): wird abgelehnt
+    mkdir -p "$dir/halb"
+    unzip -p "$dump_zip" | head -n 20 > "$dir/halb/halb.sql"
+    rc=0; out="$( cd "$dir" && printf 'm\n%s\nja\n' "$dir/halb/halb.sql" | TMPDIR="$tmpd" bash ./backup_full_db_files_zip.sh --restore --project=rprf 2>&1 )" || rc=$?
+    [ "$rc" -ne 0 ] && [[ "$out" == *"Dump completed"* ]] || { printf '%s\n' "$out" | tail -n 6; fail "Abgeschnittener Dump wurde nicht abgelehnt (Exit $rc)"; return 1; }
+    [ "$before" = "$(db_fingerprint)" ] || { fail "Abgeschnittener Dump hat die Datenbank verändert"; return 1; }
+
+    # 3. Abbruch (TERM) an der Rückfrage: Der entpackte Dump wird gelöscht
+    mkfifo "$dir/ein"
+    ( cd "$dir" && TMPDIR="$tmpd" exec bash ./backup_full_db_files_zip.sh --restore --project=rprf < "$dir/ein" > /dev/null 2>&1 ) &
+    local pid=$!
+    exec 7> "$dir/ein"
+    printf '1\n' >&7
+    local w=0
+    while [ -z "$(ls -A "$tmpd")" ] && [ "$w" -lt 50 ]; do sleep 0.2; w=$((w + 1)); done
+    [ -n "$(ls -A "$tmpd")" ] || { exec 7>&-; kill "$pid" 2>/dev/null; fail "Restore hat nicht entpackt (Test kann den Abbruch nicht prüfen)"; return 1; }
+    sleep 0.5
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    exec 7>&-
+    [ -z "$(ls -A "$tmpd")" ] || { ls -la "$tmpd"; fail "Nach Abbruch blieb der entpackte Dump liegen"; return 1; }
+    [ "$before" = "$(db_fingerprint)" ] || fail "Abbruch an der Rückfrage hat die Datenbank verändert"
 }
 
 # ===========================================================================
@@ -1929,6 +1978,61 @@ t_self_update_schutzbedingungen() {
     return 0
 }
 
+# Die neue Version läuft erst nach der Zustimmung; nur https; eigene Sperre; halber Austausch wird zurückgeholt
+t_self_update_sicherheit() {
+    need_curl || return $?
+    local dir src rc out
+    src="$TEST_TMP/upd_sec_src"
+    make_update_source "$src" "v99.5.0"
+    # Die neue Version hinterlässt beim Start eine Markierung
+    local datei="$src/raw/v99.5.0/backup_full_db_files_zip.sh"
+    { head -n 1 "$datei"; echo '[ -n "${BACKUP_TEST_MARKER:-}" ] && touch "$BACKUP_TEST_MARKER"'; tail -n +2 "$datei"; } > "$datei.neu" && mv "$datei.neu" "$datei"
+
+    # 1. Ohne Zustimmung läuft nichts von der neuen Version
+    dir="$(new_update_workdir upd_sec_nein)"
+    rc=0; BACKUP_TEST_MARKER="$dir/gestartet" run_update "$dir" "$src" --self-update >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || { fail "Ohne Zustimmung: Exit-Code $rc statt 1"; return 1; }
+    [ ! -e "$dir/gestartet" ] || { fail "Die heruntergeladene Version wurde vor der Zustimmung ausgeführt"; return 1; }
+    # Mit Zustimmung: Probelauf, dann Austausch; keine Sperre bleibt zurück
+    rc=0; BACKUP_TEST_MARKER="$dir/gestartet" run_update "$dir" "$src" --self-update --yes >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] && [ -e "$dir/gestartet" ] || { fail "Mit Zustimmung: Exit $rc, Probelauf gelaufen: $([ -e "$dir/gestartet" ] && echo ja || echo nein)"; return 1; }
+    [ ! -e "$dir/.self_update.lock" ] || { fail "Sperre der Aktualisierung blieb liegen"; return 1; }
+
+    # 2. Nur https: http-Adressen werden nicht abgerufen
+    dir="$(new_update_workdir upd_sec_http)"
+    rc=0; out="$( cd "$dir" && BACKUP_UPDATE_API_URL="file://$src/tags.json" BACKUP_UPDATE_RAW_BASE="http://127.0.0.1:9/raw" bash ./backup_full_db_files_zip.sh --self-update --yes < /dev/null 2>&1 )" || rc=$?
+    [ "$rc" -eq 2 ] && [[ "$out" == *"nur https"* ]] || { printf '%s\n' "$out" | tail -n 5; fail "http-Adresse: Exit $rc oder Meldung fehlt"; return 1; }
+    cmp -s "$dir/backup_full_db_files_zip.sh" "$MAIN_SCRIPT" || { fail "http-Adresse: Skript wurde verändert"; return 1; }
+    rc=0; ( cd "$dir" && BACKUP_UPDATE_API_URL="http://127.0.0.1:9/tags.json" bash ./backup_full_db_files_zip.sh --check-update < /dev/null >/dev/null 2>&1 ) || rc=$?
+    [ "$rc" -eq 2 ] || { fail "http-Versionsliste: Exit-Code $rc statt 2"; return 1; }
+
+    # 3. Eigene Sperre: zweite Aktualisierung bricht ab, ein Backup wartet und überspringt dann
+    dir="$(new_update_workdir upd_sec_sperre)"
+    sleep 60 &
+    local holder=$!
+    mkdir "$dir/.self_update.lock"
+    echo "$holder" > "$dir/.self_update.lock/pid.lock"
+    rc=0; out="$(run_update "$dir" "$src" --self-update --yes 2>&1)" || rc=$?
+    [ "$rc" -eq 2 ] && [[ "$out" == *"bereits eine Aktualisierung"* ]] || { kill "$holder" 2>/dev/null; fail "Zweite Aktualisierung: Exit $rc oder Meldung fehlt"; return 1; }
+    rc=0; out="$( cd "$dir" && BACKUP_SELF_UPDATE_WAIT_S=2 bash ./backup_full_db_files_zip.sh --project=kunde < /dev/null 2>&1 )" || rc=$?
+    kill "$holder" >/dev/null 2>&1; wait "$holder" 2>/dev/null
+    [ "$rc" -eq 2 ] && [[ "$out" == *"Aktualisierung der Skripte läuft noch"* ]] || { printf '%s\n' "$out" | tail -n 5; fail "Backup während Aktualisierung: Exit $rc oder Meldung fehlt"; return 1; }
+    [ ! -e "$dir/.kunde.backup.lock" ] || { fail "Übersprungenes Backup ließ seine Projektsperre liegen"; return 1; }
+    # Verwaiste Sperre (Prozess beendet) hindert nicht
+    rc=0; run_update "$dir" "$src" --self-update --yes >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] || { fail "Verwaiste Sperre blockiert die Aktualisierung (Exit $rc)"; return 1; }
+
+    # 4. Austausch scheitert mittendrin: die schon ersetzte Datei wird zurückgeholt
+    dir="$(new_update_workdir upd_sec_halb)"
+    rc=0; out="$( BACKUP_TEST_FAIL_MV=backup_full_db_files_zip.sh run_update "$dir" "$src" --self-update --yes 2>&1 )" || rc=$?
+    [ "$rc" -eq 2 ] || { fail "Halber Austausch: Exit-Code $rc statt 2"; return 1; }
+    [[ "$out" == *"wieder vollständig aktiv"* ]] || { printf '%s\n' "$out" | tail -n 5; fail "Halber Austausch: Meldung fehlt"; return 1; }
+    cmp -s "$dir/backup_full_db_files_zip.sh" "$MAIN_SCRIPT" || { fail "Halber Austausch: Hauptskript verändert"; return 1; }
+    grep -q "update_wp alt" "$dir/update_wp.sh" || { fail "Halber Austausch: update_wp.sh nicht zurückgeholt"; return 1; }
+    ls -d "$dir"/.self_update_tmp.* >/dev/null 2>&1 && { fail "Halber Austausch: temporärer Ordner blieb liegen"; return 1; }
+    return 0
+}
+
 # ===========================================================================
 # Teil H: wp-config.php auslesen und PHP-CLI-Erkennung
 # ===========================================================================
@@ -2323,6 +2427,7 @@ run_test "DB-Host mit Port und mit Socket" t_db_host_mit_port_und_socket
 run_test "Falsches DB-Passwort: Exit-Code 2, keine Reste" t_db_fehler_falsches_passwort
 run_test "Zwei Datenbanken in einem Satz" t_zwei_datenbanken
 run_test "Restore: ungültige Auswahl führt nie zu einem Import" t_restore_ungueltige_auswahl
+run_test "Restore: defektes Archiv, abgeschnittener Dump, Abbruch räumt auf" t_restore_prueft_archiv_und_raeumt_auf
 
 echo "--- Teil D: Ablauf, Projekte, Sperren, Dateien ---"
 run_test "Dateien sichern, Ausschlussmuster, Status-JSON" t_dateien_sichern_und_ausschluesse
@@ -2352,6 +2457,7 @@ run_test "--version und --check-update" t_update_pruefen
 run_test "--self-update installiert neue Version, --self-update-rollback stellt alte wieder her" t_self_update_und_rollback
 run_test "Defekte Downloads werden abgelehnt, nichts wird verändert" t_self_update_lehnt_defekte_downloads_ab
 run_test "Kein Update ohne Bestätigung, im Git-Ordner, bei laufendem Backup, ohne Quelle" t_self_update_schutzbedingungen
+run_test "Self-Update: Probelauf erst nach Zustimmung, nur https, eigene Sperre, halber Austausch" t_self_update_sicherheit
 
 echo "--- Teil H: wp-config.php und PHP-CLI ---"
 run_test "wp-config.php ohne PHP auslesen (sed-Weg, gemischte Zeilenenden)" t_wp_config_ohne_php

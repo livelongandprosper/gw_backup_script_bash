@@ -30,8 +30,12 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 ### Tests
 - Entfernt: Roundtrips mit PHP-Dumper (mysqli, PDO), nicht lesbare Routine, volle Platte, PHP-Teil des Events-Tests,
   Socket mit PHP-Dumper.
-- Neu: Ohne mysqldump endet der Lauf mit 2, ohne Dump-Datei, Status „fehler“. Alte Einstellung `php-fallback`:
-  Roundtrip über mysqldump, Hinweis in `--check`.
+- Neu: Ohne mysqldump endet der Lauf mit 2, ohne Dump-Datei, Status „fehler“, auch wenn das Datei-Backup daneben
+  gelingt; ein altes Backup wird dabei nicht gelöscht; mit alter Einstellung `php-fallback` erscheint der Hinweis.
+  Alte Einstellung `php-fallback` mit vorhandenem mysqldump: Roundtrip über mysqldump, Hinweis in `--check`.
+  (Geschärft nach dem Gegenlesen durch ChatGPT.)
+- Nicht getestet: die echte Suche nach mysqldump auf einem Server ohne mysqldump (der Test ersetzt die Suche) und
+  der interaktive Weg mit eigenem Pfad.
 
 ---
 

@@ -722,12 +722,23 @@ t_roundtrip_mysqldump() {
 # Server ohne mysqldump: Der Lauf scheitert laut (Exit-Code 2), es gibt keinen Ersatz mehr (PHP-Dumper seit 3.0.0 entfernt)
 t_ohne_mysqldump_ist_fehler() {
     need_db || return $?
-    need_php || return $?
-    local dir
+    local dir old_ts
     dir="$(new_workdir rt_auto)"
-    db_env_lines | write_env "$dir" "rtauto"
-    # find_mysqldump_bin so überschreiben, als gäbe es kein Dump-Werkzeug
-    cat > "$dir/ohne_mysqldump.sh" <<'EOF'
+    make_site "$dir/site_src"
+    # Alte Projektdatei (php-fallback), Datenbank und Website: Das Datei-Backup darf den gescheiterten Dump nicht überdecken
+    {
+        db_env_lines
+        echo "MYSQLDUMP_BIN='php-fallback'"
+        echo "SOURCE_FILES_DIR='$dir/site_src'"
+        echo "RETENTION_MODE='tage'"
+        echo "KEEP_DAILY_DAYS=14"
+        echo "KEEP_MIN_SETS=1"
+    } | write_env "$dir" "rtauto"
+    mkdir -p "$dir/rtauto"
+    old_ts="$(ts_days_ago 40)"
+    echo "alt" > "$dir/rtauto/rtauto_${old_ts}_files.zip"
+    # find_mysqldump_bin so überschreiben, als gäbe es kein Dump-Werkzeug; danach wie das Hauptprogramm enden
+    cat > "$dir/ohne_mysqldump.sh" <<'SKRIPT'
 #!/bin/bash
 cd "$(dirname "$0")" || exit 1
 source ./backup_full_db_files_zip.sh --source-only >/dev/null 2>&1
@@ -735,14 +746,22 @@ find_mysqldump_bin() { return 1; }
 overall_exitcode=0
 all_project_json_results=()
 run_backup_for_project "$PWD/.env.rtauto" < /dev/null
-EOF
+exit "$overall_exitcode"
+SKRIPT
     create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
     local out rc=0
     out="$(bash "$dir/ohne_mysqldump.sh" 2>&1)" || rc=$?
     [ "$rc" -eq 2 ] || { printf '%s\n' "$out" | tail -n 12; fail "Lauf ohne mysqldump endete mit $rc statt 2"; return 1; }
     [[ "$out" == *"Ohne mysqldump/mariadb-dump gibt es kein Datenbank-Backup"* ]] || { printf '%s\n' "$out" | tail -n 8; fail "Klare Meldung ohne mysqldump fehlt"; return 1; }
+    [[ "$out" == *"Den PHP-Dumper gibt es seit 3.0.0 nicht mehr"* ]] || { fail "Hinweis auf die alte Einstellung php-fallback fehlt"; return 1; }
     ! ls "$dir"/rtauto/*.sql* >/dev/null 2>&1 || { fail "Ohne mysqldump blieb eine Dump-Datei liegen"; return 1; }
     [ "$(json_get "$dir/status/rtauto.last.json" '$j["status"]')" = "fehler" ] || { fail "Statusdatei meldet keinen Fehler"; return 1; }
+    [ "$(json_get "$dir/status/rtauto.last.json" '$j["exitcode"]')" = "2" ] || { fail "Statusdatei: Exit-Code nicht 2"; return 1; }
+    [ -f "$dir/rtauto/rtauto_${old_ts}_files.zip" ] || { fail "Nach gescheitertem Dump wurde ein altes Backup gelöscht"; return 1; }
+    # Die Suche nach dem Dump-Werkzeug gibt „php-fallback“ nie mehr zurück
+    local gefunden
+    gefunden="$( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; MYSQLDUMP_BIN='php-fallback'; find_mysqldump_bin 2>/dev/null || true )"
+    [ "$gefunden" != "php-fallback" ] || fail "find_mysqldump_bin liefert noch php-fallback"
 }
 
 # Eine alte Projektdatei mit MYSQLDUMP_BIN='php-fallback': Es wird mysqldump genommen, die Prüfung weist auf die Zeile hin

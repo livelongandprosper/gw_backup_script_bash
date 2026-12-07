@@ -990,6 +990,8 @@ t_events_ohne_recht() {
         local dump_text
         dump_text="$(unzip -p "$dir"/evdump/evdump_*.sql.zip)"
         [[ "$dump_text" == *"auftrag_neu"* ]] || { fail "mysqldump ohne Recht EVENT: Trigger fehlt im Dump"; return 1; }
+        [ "$(json_get "$dir/status/evdump.last.json" '$j["status"]')" = "ok" ] || { fail "mysqldump ohne Recht EVENT: Status ist nicht ok"; return 1; }
+        [[ "$(json_get "$dir/status/evdump.last.json" '$j["hinweise"][0] ?? ""')" == *"Events der Datenbank"*"Recht EVENT fehlt"* ]] || { fail "mysqldump ohne Recht EVENT: Hinweis fehlt in der Statusdatei"; return 1; }
     fi
     # PHP-Dumper
     dir="$(new_workdir ev_php)"
@@ -1000,7 +1002,10 @@ t_events_ohne_recht() {
     grep -q "Events sind mit diesem Datenbankbenutzer nicht lesbar" "$dir"/log/*.log || { fail "PHP-Dumper: Hinweis auf fehlende Events fehlt im Protokoll"; return 1; }
     local php_dump_text
     php_dump_text="$(unzip -p "$dir"/evphp/evphp_*.sql.zip)"
-    [[ "$php_dump_text" == *"auftrag_neu"* ]] || fail "PHP-Dumper ohne Recht EVENT: Trigger fehlt im Dump"
+    [[ "$php_dump_text" == *"auftrag_neu"* ]] || { fail "PHP-Dumper ohne Recht EVENT: Trigger fehlt im Dump"; return 1; }
+    [ "$(json_get "$dir/status/evphp.last.json" '$j["status"]')" = "ok" ] || { fail "PHP-Dumper ohne Recht EVENT: Status ist nicht ok"; return 1; }
+    [ "$(json_get "$dir/status/evphp.last.json" 'count($j["warnungen"])')" = "0" ] || { fail "PHP-Dumper ohne Recht EVENT: fehlende Events zählen als Warnung"; return 1; }
+    [[ "$(json_get "$dir/status/evphp.last.json" '$j["hinweise"][0] ?? ""')" == *"Events der Datenbank"*"Recht EVENT fehlt"* ]] || { fail "PHP-Dumper ohne Recht EVENT: Hinweis fehlt in der Statusdatei"; return 1; }
 }
 
 t_php_dump_unlesbare_routine_ist_warnung() {
@@ -1174,6 +1179,7 @@ EOF
     [ -s "$dir/status/dateien.last.json" ] || { fail "Status-JSON fehlt"; return 1; }
     if command -v php >/dev/null 2>&1; then
         [ "$(json_get "$dir/status/dateien.last.json" '$j["exitcode"]')" = "0" ] || { fail "Status-JSON: exitcode != 0"; return 1; }
+        [ "$(json_get "$dir/status/dateien.last.json" 'json_encode($j["hinweise"] ?? null)')" = "[]" ] || { fail "Status-JSON: Feld hinweise fehlt oder ist nicht leer"; return 1; }
         [ "$(json_get "$dir/status/dateien.last.json" '$j["dateien"][0]["geprueft"]')" = "true" ] || { fail "Status-JSON: Datei nicht als geprüft markiert"; return 1; }
     fi
     return 0

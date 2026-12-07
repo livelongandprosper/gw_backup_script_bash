@@ -7,6 +7,28 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [2.6.1] - 2026-12-07
+
+Entscheidung zu Fund 1 (Events ohne das Recht EVENT): bleibt ein Hinweis, wird aber sichtbar.
+
+### Geändert
+- **Neues Feld `hinweise` in der Statusdatei** (`status/<PROJEKT>.last.json`). Fehlt dem Datenbankbenutzer das Recht
+  EVENT, steht dort „Events der Datenbank '…' nicht gesichert (Recht EVENT fehlt)“. Status und Exit-Code bleiben
+  unverändert: Viele Hoster vergeben das Recht nicht, als Warnung stünde jeder Lauf dort dauerhaft auf Gelb und
+  echte Warnungen gingen unter. Gilt für mysqldump und den PHP-Dumper (neue Exit-Codes 4 = nur Events fehlen,
+  5 = Events und andere Objekte fehlen; beide werden im Skript ausgewertet und kommen nicht nach außen).
+
+### Behoben
+- **Eigener Pfad zu mysqldump (interaktiver Ersatzweg) sicherte nie Events.** Er lief ohne `--events`. Jetzt wie
+  der Hauptweg: erst mit Events, ohne das Recht EVENT ein zweites Mal ohne, mit Hinweis.
+
+### Tests
+- „Ohne Recht EVENT“ prüft jetzt zusätzlich für mysqldump und PHP-Dumper: Status `ok`, keine Warnung, Hinweis in
+  der Statusdatei. Ein normaler Lauf hat ein leeres Feld `hinweise`.
+- Nicht automatisch getestet: der interaktive Ersatzweg (braucht ein Terminal und eine Eingabe).
+
+---
+
 ## [2.6.0] - 2026-12-06
 
 Erstes Paket aus der Prüfung durch ein drittes Modell (Dezember 2026): Stellen, an denen ein Lauf Erfolg meldete,

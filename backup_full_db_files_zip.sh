@@ -28,7 +28,7 @@ before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
 # (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='2.6.0'
+SCRIPT_VERSION='2.6.1'
 
 ###
 # BackupScript zum Backup von Websites
@@ -5124,6 +5124,7 @@ function backup_db_via_php() {
         // (das Hauptskript wertet den Lauf dann als Warnung).
         // ------------------------------------------------------------------------------------------
         $warnungen = 0;
+        $eventsFehlen = false;
         $warn = function($text) use (&$warnungen) {
             $warnungen++;
             fwrite(STDERR, "PHP-Dumper WARNUNG: $text\n");
@@ -5232,6 +5233,7 @@ function backup_db_via_php() {
         $liste = $abfrage("SHOW EVENTS WHERE Db = " . $lit($db));
         if ($liste === null) {
             fwrite(STDERR, "PHP-Dumper Hinweis: Events sind mit diesem Datenbankbenutzer nicht lesbar (Recht EVENT fehlt) und werden nicht gesichert.\n");
+            $eventsFehlen = true;
             $liste = [];
         }
         foreach ($liste as $z) {
@@ -5252,12 +5254,20 @@ function backup_db_via_php() {
             fwrite(STDERR, "PHP-Dumper: Die Zieldatei konnte nicht vollständig auf die Platte geschrieben werden\n");
             exit(1);
         }
-        exit($warnungen > 0 ? 3 : 0);
+        // 3: Objekte fehlen; 4: nur die Events fehlen (Recht EVENT); 5: beides.
+        exit(($warnungen > 0 ? 3 : 0) + ($eventsFehlen ? ($warnungen > 0 ? 2 : 4) : 0));
     ' 2>> "$log_target"
     local php_dump_rc=$?
     # Exit-Code 3: Der Dump ist geschrieben, aber mindestens ein Objekt (Routine, View, Trigger, Event) fehlt darin.
-    if [ "$php_dump_rc" -eq 3 ]; then
+    # Exit-Code 4: Events ließen sich nicht lesen (Recht EVENT fehlt). Das ist ein Hinweis, keine Warnung. 5: beides.
+    if [ "$php_dump_rc" -eq 4 ] || [ "$php_dump_rc" -eq 5 ]; then
+        DB_EVENTS_FEHLEN="true"
+    fi
+    if [ "$php_dump_rc" -eq 3 ] || [ "$php_dump_rc" -eq 5 ]; then
         PHP_DUMP_UNVOLLSTAENDIG="true"
+        return 0
+    fi
+    if [ "$php_dump_rc" -eq 4 ]; then
         return 0
     fi
     return "$php_dump_rc"
@@ -5323,6 +5333,7 @@ function backup_db() {
 
     created_db_dump_file=""
     PHP_DUMP_UNVOLLSTAENDIG="false"
+    DB_EVENTS_FEHLEN="false"
 
     # Datenbanken sichern
     if [ "$db_name" != "" ]
@@ -5379,6 +5390,7 @@ function backup_db() {
             dump_err_text="$(cat "$dump_err_file" 2>/dev/null)"
             if [ "$dump_status" -ne 0 ] && [[ "$dump_err_text" == *[Ss]how\ [Ee]vents* ]]; then
                 echo "  Hinweis: Events sind mit diesem Datenbankbenutzer nicht lesbar (Recht EVENT fehlt). Die Datenbank wird ohne Events gesichert." | tee -a "$log_file_name"
+                DB_EVENTS_FEHLEN="true"
                 MYSQL_PWD="$db_password" "$dump_bin" \
                     "${mysqldump_opts[@]}" \
                     "${db_conn_args[@]}" \
@@ -5444,8 +5456,18 @@ function backup_db() {
                             c_help="$("$custom_dump_bin" --help 2>&1 || true)"
                             [[ "$c_help" == *"--column-statistics"* ]] && c_opts+=("--column-statistics=0")
                             [[ "$c_help" == *"--set-gtid-purged"* ]] && c_opts+=("--set-gtid-purged=OFF")
-                            MYSQL_PWD="$db_password" "$custom_dump_bin" "${c_opts[@]}" "${db_conn_args[@]}" -u"$db_user" "$db_name" > "$sql_file" 2>> "$log_file_name"
+                            # Wie oben: erst mit Events, ohne das Recht EVENT ein zweites Mal ohne.
+                            local c_err_file="$sql_file.err.$$"
+                            MYSQL_PWD="$db_password" "$custom_dump_bin" "${c_opts[@]}" --events "${db_conn_args[@]}" -u"$db_user" "$db_name" > "$sql_file" 2> "$c_err_file"
                             dump_status=$?
+                            if [ "$dump_status" -ne 0 ] && [[ "$(cat "$c_err_file" 2>/dev/null)" == *[Ss]how\ [Ee]vents* ]]; then
+                                echo "  Hinweis: Events sind mit diesem Datenbankbenutzer nicht lesbar (Recht EVENT fehlt). Die Datenbank wird ohne Events gesichert." | tee -a "$log_file_name"
+                                DB_EVENTS_FEHLEN="true"
+                                MYSQL_PWD="$db_password" "$custom_dump_bin" "${c_opts[@]}" "${db_conn_args[@]}" -u"$db_user" "$db_name" > "$sql_file" 2> "$c_err_file"
+                                dump_status=$?
+                            fi
+                            cat "$c_err_file" >> "$log_file_name" 2>/dev/null
+                            rm -f "$c_err_file"
                         else
                             echo "  [FEHLER] '$custom_dump_bin' existiert nicht oder ist nicht ausführbar." | tee -a "$log_file_name" >&2
                         fi
@@ -5612,6 +5634,8 @@ function run_backup_for_project() {
     local project_exitcode=0
     local project_warnings=()
     local project_errors=()
+    # Hinweise ändern Status und Exit-Code nicht, stehen aber in der Statusdatei (z. B. Events ohne Recht EVENT).
+    local project_hints=()
 
     local created_files_paths=()
     local created_files_types=()
@@ -5830,6 +5854,9 @@ function run_backup_for_project() {
                 local current_db_name="${db_names[$db_backup_i]}"
                 backup_db "${db_hosts[$db_backup_i]}" "$current_db_name" "${db_users[$db_backup_i]}" "${db_passwords[$db_backup_i]}" "$backup_run_timestamp" "$project_env_file"
                 local db_backup_status=$?
+                if [ "${DB_EVENTS_FEHLEN:-false}" = "true" ]; then
+                    project_hints+=("Events der Datenbank '$current_db_name' nicht gesichert (Recht EVENT fehlt)")
+                fi
 
                 if [ "$db_backup_status" -eq 2 ] || [ -z "$created_db_dump_file" ] || [ ! -f "$created_db_dump_file" ]; then
                     echo "FEHLER: Datenbank '$current_db_name' konnte nicht gesichert werden!" | tee -a "$log_file_name" >&2
@@ -6280,6 +6307,8 @@ function run_backup_for_project() {
 
     local warnungen_json
     warnungen_json="$(json_string_array ${project_warnings[@]+"${project_warnings[@]}"})"
+    local hinweise_json
+    hinweise_json="$(json_string_array ${project_hints[@]+"${project_hints[@]}"})"
     local fehler_json
     fehler_json="$(json_string_array ${project_errors[@]+"${project_errors[@]}"})"
 
@@ -6322,6 +6351,7 @@ function run_backup_for_project() {
   },
   "lokal_geloescht": $lokal_geloescht_val,
   "warnungen": $warnungen_json,
+  "hinweise": $hinweise_json,
   "fehler": $fehler_json,
   "logdatei": "$(json_escape "$log_file_name")"
 }

@@ -79,6 +79,7 @@ Fertig! Danach können Backups und Updates jederzeit interaktiv per Menü oder a
   - Der Mindestbestand (`KEEP_MIN_SETS`) gilt getrennt für Sätze mit Datenbank und Sätze mit Datei-Archiv. Dateien mit 0 Bytes zählen nicht als Backup.
 - **Maschinenlesbarer Status & CLI-JSON**:
   - nach jedem Lauf wird `status/<PROJEKT>.last.json` geschrieben
+  - `hinweise` listet, was fehlt, aber Status und Exit-Code nicht ändert: Fehlt dem Datenbankbenutzer das Recht EVENT, wird ohne Events gesichert und das hier vermerkt (viele Hoster vergeben das Recht nicht; als Warnung stünde jeder Lauf dort dauerhaft auf Gelb)
   - `--json` gibt den Status als reines JSON auf `stdout` aus (restliche Ausgaben auf `stderr`)
 - **Optionaler Quiet-Modus**: `--quiet` / `-q` gibt nur Fehler und eine einzeilige Zusammenfassung aus
 - pro Lauf frei wählbar: alle Projekte oder nur ein bestimmtes, und alles/nur Datenbank(en)/nur Dateien

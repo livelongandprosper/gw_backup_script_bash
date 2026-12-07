@@ -96,6 +96,8 @@ Die aktuelle Codebasis besteht aus zwei Hauptskripten sowie zugehörigen Konfigu
 graph LR
     E1[Etappe 1: Ehrliche Backup-Rückmeldung] --> E2[Etappe 2: Hetzner Storage Box]
     E2 --> E2b[Etappe 2b: Wiederherstellung üben]
+    E2 --> E2c[Etappe 2c: Verschlüsselte Backups]
+    E2c --> E2b
     E1 --> E3[Etappe 3: update_wp.sh & Gotenberg 9]
     E3 --> E3b[Etappe 3b: ApiFlash statt Gotenberg]
     E2b --> E4[Etappe 4: Mac-Wrapper - optional]
@@ -272,6 +274,117 @@ Praktischer Nachweis der Wiederherstellbarkeit: Ein Backup ist nur so gut wie se
 
 #### Aufwandsschätzung
 **S** (Erstellung `RESTORE.md` und Durchführung des initialen Test-Restores).
+
+---
+
+### Etappe 2c: Backups vor dem Upload verschlüsseln (öffentlicher Schlüssel)
+*Status: geplant. Neu aufgenommen am 07.12.2026 nach einem Sicherheitsvorfall auf einer Kundenseite; vorher unter „Nicht im Umfang“ geführt.*
+
+#### Anlass & Neubewertung
+Bisher war die Verschlüsselung bewusst ausgeschlossen (siehe frühere Fassung von Abschnitt 6): Die Unterkonten pro Kunde
+trennen die Kunden voneinander, und eine Verschlüsselung erhöht das Risiko eines Totalverlusts bei verlorenem Schlüssel.
+
+Der Vorfall vom 02.–06.12.2026 hat einen Fall gezeigt, den die Unterkonten nicht abdecken: Angreifer konnten über eine
+Plugin-Lücke Befehle als Projektbenutzer ausführen und damit alles im Projekt lesen, auch die `.env.<projekt>` mit den
+Zugangsdaten zur Storage Box. Mit diesen Zugangsdaten lässt sich die **gesamte Backup-Historie** dieses Kunden
+herunterladen: Datenbank-Dumps aus Monaten, einschließlich Formulareinträgen, die auf der Live-Seite längst gelöscht
+sind. Dasselbe gilt, wenn das Hetzner-Konto selbst übernommen wird. Die ZFS-Snapshots schützen vor dem Löschen,
+nicht vor dem Lesen.
+
+Eine Verschlüsselung mit einem **öffentlichen Schlüssel** schließt diese Lücke, ohne einen geheimen Schlüssel auf den
+Kundenserver zu legen: Der Server kann nur verschlüsseln, entschlüsseln kann nur der private Schlüssel, der den
+Kundenserver nie berührt.
+
+#### Ziel & Nutzen
+- Was auf der Storage Box liegt, ist ohne den privaten Schlüssel wertlos, auch für jemanden mit gültigen Zugangsdaten
+  zum Unterkonto oder zum Hetzner-Konto.
+- Auf dem Kundenserver liegt nur der öffentliche Schlüssel. Ein Angreifer im Projekt gewinnt damit nichts.
+- Weniger Angriffsfläche für personenbezogene Daten in Backups (DSGVO, Art. 32), und im Ernstfall eine klare Aussage
+  für die Datenschutz-Bewertung: „Die externen Backups sind verschlüsselt, der Schlüssel lag nicht auf dem Server.“
+
+#### Abgrenzung (was die Verschlüsselung nicht leistet)
+- Sie schützt nicht die Live-Seite und nicht die lokalen Backups auf dem Kundenserver. Wer dort als Projektbenutzer
+  Befehle ausführt, kann die Datenbank ohnehin direkt lesen.
+- Sie verhindert kein Löschen. Dafür bleiben die Unterkonten und ZFS-Snapshots aus Etappe 2 zuständig.
+
+#### Aufgaben-Checkliste
+- [x] **Werkzeug festlegen:** `gpg` (siehe Abschnitt 5).
+- [ ] **Schlüssel anlegen und verwalten im Maschinenraum** (auf dem Mac, nie auf dem Kundenserver): Konzept im Plan-Dokument von gw_maintenance, Abschnitt „Konzept: Schlüssel für verschlüsselte Backups im Maschinenraum“.
+- [ ] **Konfiguration pro Projekt** in `.env.<projekt>`, standardmäßig aus (abwärtskompatibel):
+  - `ENCRYPTION_MODE='off'` | `'remote'` (nur die übertragenen Kopien verschlüsseln, lokal bleibt das Klartext-Backup
+    für schnelle Wiederherstellung) | `'all'` (auch lokal nur verschlüsselt aufbewahren).
+  - `ENCRYPTION_RECIPIENT` bzw. `ENCRYPTION_PUBLIC_KEY_FILE`: der öffentliche Schlüssel. Nie ein privater Schlüssel,
+    nie eine Passphrase.
+  - Das Skript bricht mit ROT ab, wenn in der Konfiguration oder im Projektordner etwas liegt, das nach einem privaten
+    Schlüssel aussieht (z. B. `AGE-SECRET-KEY-`, `BEGIN PGP PRIVATE KEY`, `BEGIN PRIVATE KEY`).
+- [ ] **Ablauf im Backup-Lauf:**
+  1. Backup wie bisher erstellen und mit `verify_backup` im Klartext prüfen.
+  2. Jede Datei des Satzes einzeln verschlüsseln (`<datei>.gpg`), in eine temporäre Datei, danach
+     atomar umbenennen.
+  3. Ergebnis prüfen: Datei vorhanden, nicht leer, Kopfzeile des Formats vorhanden, plausibles Größenverhältnis.
+  4. Nur die geprüften verschlüsselten Dateien übertragen. Klartext nie auf die Storage Box.
+  5. Schlägt die Verschlüsselung fehl: keine Übertragung, Status GELB (lokales Backup intakt) und deutliche Meldung.
+     Nie stillschweigend unverschlüsselt hochladen.
+- [ ] **Aufbewahrung & Aufräumen** erkennen die neuen Endungen: Ein Satz aus verschlüsselten Dateien ist ein vollwertiger
+  Satz; Klartext- und verschlüsselte Variante desselben Satzes werden nicht doppelt gezählt; Löschverbot bei Fehlern
+  bleibt unverändert.
+- [ ] **Wiederherstellung** (`--restore`): erkennt verschlüsselte Dateien und verlangt den privaten Schlüssel zur
+  Laufzeit (Pfad oder Standardeingabe), ohne ihn zu speichern. Empfohlen ist das Entschlüsseln auf dem Mac; das
+  Skript nennt den passenden Befehl.
+- [ ] **Schlüsselverwaltung dokumentieren** (`README.md`, `RESTORE.md` aus Etappe 2b):
+  - Ein eigenes Schlüsselpaar pro Kunde (siehe Abschnitt 5).
+  - Privater Schlüssel in 1Password **und** eine Offline-Kopie (z. B. ausgedruckt oder auf einem verschlüsselten
+    USB-Stick an einem anderen Ort). Ohne privaten Schlüssel sind alle verschlüsselten Backups verloren.
+  - Schlüsselwechsel: neuer öffentlicher Schlüssel in `.env.<projekt>`; alte Backups bleiben mit dem alten
+    privaten Schlüssel lesbar, deshalb alte private Schlüssel nie löschen, solange Backups damit existieren.
+- [ ] **Status-JSON** (`status/<PROJEKT>.last.json`) um `encryption` erweitern (Modus, Werkzeug, Fingerabdruck des
+  öffentlichen Schlüssels, Ergebnis), damit der Maschinenraum es anzeigen kann.
+- [ ] **Maschinenraum-Backup-Test** anpassen: Er holt verschlüsselte Backups, entschlüsselt sie lokal auf dem Mac mit dem
+  privaten Schlüssel aus 1Password und prüft danach wie bisher. So wird die Entschlüsselbarkeit bei jedem Test
+  mitgeprüft.
+- [ ] **Setup-Assistent:** fragt nach dem öffentlichen Schlüssel, prüft sein Format, verschlüsselt eine Testdatei und
+  zeigt den Fingerabdruck an.
+
+#### Betroffene Dateien & Funktionen
+- `backup_full_db_files_zip.sh`: neue Funktionen für Verschlüsseln und Prüfen, Anpassungen an Übertragung,
+  Aufbewahrung, `--restore`, Setup-Assistent und Status-JSON.
+- `.env.example`, `README.md`, `RESTORE.md`, `CHANGELOG.md`, `test_backup_suite.sh`, `test_retention_suite.sh`.
+
+#### Abnahmekriterien
+1. Mit `ENCRYPTION_MODE='remote'` liegt auf der Storage Box keine einzige Klartext-Datei; jede übertragene Datei lässt
+   sich mit dem privaten Schlüssel auf dem Mac entschlüsseln und ergibt ein Backup, das `verify_backup` besteht.
+2. Auf dem Kundenserver gibt es zu keinem Zeitpunkt einen privaten Schlüssel; das Skript verweigert den Lauf, wenn es
+   einen findet.
+3. Ein Fehler bei der Verschlüsselung führt nie zu einem unverschlüsselten Upload.
+4. Bestehende Projekte ohne `ENCRYPTION_MODE` verhalten sich exakt wie vorher.
+5. Eine vollständige Wiederherstellung aus einem verschlüsselten Storage-Box-Backup gelingt nach `RESTORE.md`.
+
+#### Testplan & Fehlerfälle
+- *Test 1 (Rundreise):* Backup mit Testdatenbank erstellen, verschlüsseln, entschlüsseln, Dump einspielen, Inhalte
+  vergleichen.
+- *Test 2 (kein Klartext remote):* Übertragung gegen den Test-SFTP-Server; dort darf nur die verschlüsselte Endung
+  ankommen.
+- *Test 3 (Werkzeug fehlt / defekt):* Verschlüsselung scheitert → keine Übertragung, GELB, lokales Backup unangetastet.
+- *Test 4 (falscher oder fehlender öffentlicher Schlüssel):* Abbruch mit klarer Meldung, kein Upload.
+- *Test 5 (privater Schlüssel im Projekt):* Datei mit `AGE-SECRET-KEY-`-Inhalt im Projektordner → ROT, kein Lauf.
+- *Test 6 (Aufbewahrung):* gemischte Sätze aus Klartext- und verschlüsselten Dateien werden korrekt gezählt, nichts
+  Fremdes wird gelöscht.
+- *Test 7 (Abwärtskompatibilität):* bestehende `.env`-Dateien ohne neue Variablen → identisches Verhalten.
+- *Test 8 (macOS & Shared Hosting):* läuft unter Bash 3.2 (macOS) und auf einem typischen Shared-Hosting-Server ohne
+  Root.
+
+#### Risiken & Abwärtskompatibilität
+- *Schlüsselverlust = Totalverlust* der verschlüsselten Backups. Gegenmittel: zwei unabhängige Kopien des privaten
+  Schlüssels und der regelmäßige Wiederherstellungs-Drill aus Etappe 2b, der das Entschlüsseln mit einschließt.
+- *Langsamere Notfall-Wiederherstellung:* Ein Entschlüsselungsschritt kommt hinzu. Mit `ENCRYPTION_MODE='remote'`
+  bleibt für den häufigsten Fall (Wiederherstellung vom lokalen Backup) alles wie bisher.
+- *Verfügbarkeit des Werkzeugs auf Shared Hosting:* Nicht jeder Hoster hat `age` oder `gpg`. Siehe offene Entscheidung.
+- *Rechenzeit und Speicherplatz:* Verschlüsseln braucht kurzzeitig doppelten Platz und CPU-Zeit; bei großen
+  Datei-Archiven auf das Kontingent achten.
+- *Abwärtskompatibilität:* Standard ist `off`; ohne Konfiguration ändert sich nichts.
+
+#### Aufwandsschätzung
+**M** (Verschlüsselung, Aufbewahrung und Wiederherstellung anpassen, Tests, Dokumentation).
 
 ---
 
@@ -509,6 +622,8 @@ Automatisierte Erstellung transparenter Monatsberichte für Kunden sowie eine ü
 | :--- | :--- | :--- | :--- |
 | **Storage Box Provisionierung (Etappe 2)** | Wie werden Unterkonten bei Hetzner angelegt? | A: Manuell im Hetzner Robot / Cloud Console.<br>B: Automatisiert über Hetzner Robot WebService API. | **Option A** für Start (einfach, keine API-Token auf dem Webserver nötig). Optional später CLI-Helper für den Mac. |
 | **SSH-Port & Hostkeys (Etappe 2)** | Wie wird der SSH-Hostkey der Storage Box verifiziert? | A: Interaktive Bestätigung beim Setup (`ssh -p 23`).<br>B: Vorkonfigurierte `known_hosts`-Einträge für Hetzner Storage Boxen. | **Option A** mit Speicherung in projekteigenem `known_hosts`-File. |
+| **Verschlüsselungswerkzeug (Etappe 2c)** | Womit wird auf dem Kundenserver verschlüsselt? | A: `age` (einfach, nur öffentlicher Schlüssel; einzelne Datei, muss ggf. unter `bin/` mitgeliefert werden).<br>B: `gpg` mit öffentlichem Schlüssel (oft vorhanden, aber umständlicher in der Handhabung).<br>C: `openssl` als hybride Verschlüsselung (fast überall vorhanden, aber selbst gebautes Verfahren mit mehr Fehlerquellen). | **Entschieden am 07.12.2026: B (`gpg`).** Auf den Kundenservern bereits vorhanden (z. B. GnuPG 2.4.9 bei Mittwald), nichts mitzuliefern. Aufruf ohne Rückfragen (`--batch --yes --trust-model always --recipient-file`), eigener temporärer `GNUPGHOME`. Vor dem Einsatz auf weiteren Hostern `gpg --version` prüfen. |
+| **Schlüsselpaare (Etappe 2c)** | Ein Schlüsselpaar für alle Kunden oder eines pro Kunde? | A: Ein gemeinsames Paar.<br>B: Ein Paar pro Kunde. | **Entschieden am 07.12.2026: B (ein Paar pro Kunde).** Geht ein privater Schlüssel verloren oder wird er bekannt, betrifft das nur die Backups dieses Kunden. Die Paare entstehen und liegen im Maschinenraum auf dem Mac. |
 | **Gotenberg-Zugangsdaten (Etappe 3)** | Sollen Gotenberg-Zugangsdaten pro Kunde getrennt oder zentral gemeinsam genutzt werden? | A: Zentraler gemeinsamer Zugang für alle Kunden in `.gotenberg`.<br>B: Eigener API-Benutzer pro Kunde. | **Entschieden für Etappe 3b:** Ablösung von Gotenberg durch ApiFlash (`https://apiflash.com/`) mit zentralem `APIFLASH_ACCESS_KEY` in `.apiflash`. |
 | **ApiFlash-Optionen (Etappe 3b)** | Welche ApiFlash-Parameter sollen standardmäßig aktiv sein? | A: `fresh=true`, `full_page=true`, `no_cookie_banners=true`, `delay=5`.<br>B: Minimaler Aufruf ohne `no_cookie_banners`. | **Option A**, um gecachte Altbilder und Cookie-Banner-Abweichungen im Vorher-/Nachher-Diff zu vermeiden. |
 | **Mac-Tooling (Etappe 4)** | Welcher Tech-Stack für das Mac-Wrapper-Skript? | A: Reines Bash-Skript mit `curl` und `ssh`.<br>B: Node.js / TypeScript CLI mit Playwright-Integration. | **Option A** als Kern (läuft out-of-the-box auf jedem Mac ohne Node-Abhängigkeiten). |
@@ -520,15 +635,14 @@ Automatisierte Erstellung transparenter Monatsberichte für Kunden sowie eine ü
 
 Die folgenden Architekturen und Ansätze wurden bewusst ausgeschlossen, um die Wartungs-Toolchain schlank, robust und ohne unnötige Betriebskosten zu halten:
 
+*Hinweis: Die Verschlüsselung der Backups vor dem Upload stand bis zum 07.12.2026 hier und ist seitdem als Etappe 2c geplant.*
+
 1. **Zentraler Kontrollserver / Web-SaaS-Plattform:**
    - *Begründung:* Ein zentraler Webserver mit permanentem Schreibzugriff auf alle Kundenserver stellt ein enormes Sicherheitsrisiko (Single Point of Compromise) dar und erfordert laufende Serverwartung. Der "Mensch-in-der-Schleife"-Ansatz vom lokalen Mac aus ist sicherer und wartungsärmer.
    - *Neubewertung ab:* $> 100$ parallel betreuten WordPress-Kundeninstanzen.
 2. **Asynchrone Message-Queues (RabbitMQ, Redis, Celery):**
    - *Begründung:* Völlig überdimensioniert für zeitgesteuerte oder manuelle Wartungsläufe. Synchrone SSH-Ausführung mit klaren Exitcodes liefert direktes Feedback.
    - *Neubewertung:* Nicht vorgesehen.
-3. **Ende-zu-Ende-Verschlüsselung mit `age` / GPG vor dem Upload:**
-   - *Begründung:* Die Verwendung dedizierter Unterkonten pro Kunde (Etappe 2) deckt den Hauptanwendungsfall (Absicherung gegen gegenseitigen Zugriff und Isolation) bereits vollständig ab. Eine zusätzliche Verschlüsselung vor dem Upload erhöht die Komplexität drastisch, birgt bei Schlüsselverlust das Risiko eines Totalverlusts und erschwert jede schnelle Notfall-Wiederherstellung im Ernstfall erheblich.
-   - *Neubewertung bei:* Gesetzlich oder vertraglich vorgeschriebenen Zero-Knowledge-Vorgaben bei hochsensiblen Kundendaten.
-4. **Vollautomatische unbeaufsichtigte Core-Major-Updates ohne Administrator-Freigabe:**
+3. **Vollautomatische unbeaufsichtigte Core-Major-Updates ohne Administrator-Freigabe:**
    - *Begründung:* Major-Updates von WordPress sowie Breaking Changes in Plugins erfordern immer menschliche Freigabe.
    - *Neubewertung:* Nicht vorgesehen (Mensch bleibt in der Schleife).

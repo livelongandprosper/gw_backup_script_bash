@@ -7,6 +7,34 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [3.0.0] - 2026-12-07
+
+### Entfernt
+- **Der PHP-Dumper ist entfernt** (Entscheidung Gregor, 07.12.2026). Er sprang bisher ein, wenn auf dem Server weder
+  `mysqldump` noch `mariadb-dump` zu finden war, im Cronjob sogar ohne Rückfrage. Seine Dumps hatten bekannte
+  Schwächen (generierte Spalten, Geometrie- und Binärspalten, Views ohne Zeichensatz; Paket 3 der Prüfung), und er
+  lief auf Gregors Servern nicht. Jetzt gilt: Ohne `mysqldump`/`mariadb-dump` scheitert die Datenbank-Sicherung mit
+  Exit-Code 2 und der Meldung „Ohne mysqldump/mariadb-dump gibt es kein Datenbank-Backup“. Im interaktiven Betrieb
+  lässt sich weiter ein eigener Pfad angeben. Paket 3 entfällt damit.
+- Steht in einer Projektdatei noch `MYSQLDUMP_BIN='php-fallback'`, wird die Zeile ignoriert und `mysqldump` gesucht.
+  `--check` weist mit einer Warnung darauf hin.
+- Alte Dumps des PHP-Dumpers lassen sich weiter mit `--restore` einspielen.
+- Die Verbindungsprüfung in `--check` nutzt PHP weiterhin, wenn kein `mysql`-Client da ist (nur lesend).
+
+### Achtung beim Aktualisieren
+- Server ohne `mysqldump`/`mariadb-dump`, die bisher still über den PHP-Dumper gesichert haben, bekommen ab dieser
+  Version kein Datenbank-Backup mehr, sondern jeden Lauf einen Fehler (ROT). Vor dem Tag prüfen: In den Protokollen
+  steht dann „Verwende integrierten PHP-Datenbank-Dumper“ oder „Weiche automatisch auf integrierten
+  PHP-Datenbank-Dumper aus“.
+
+### Tests
+- Entfernt: Roundtrips mit PHP-Dumper (mysqli, PDO), nicht lesbare Routine, volle Platte, PHP-Teil des Events-Tests,
+  Socket mit PHP-Dumper.
+- Neu: Ohne mysqldump endet der Lauf mit 2, ohne Dump-Datei, Status „fehler“. Alte Einstellung `php-fallback`:
+  Roundtrip über mysqldump, Hinweis in `--check`.
+
+---
+
 ## [2.7.1] - 2026-12-07
 
 Zwei Fehlschläge der Testsuite auf macOS (Gregors Lauf vom 07.12.2026).

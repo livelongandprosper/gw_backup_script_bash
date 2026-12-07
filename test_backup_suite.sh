@@ -521,22 +521,14 @@ t_php_code_intakt() {
             return 0
         }
         php_mysql_available() { return 0; }
-        backup_db_via_php "h" "3306" "u" "p" "db" "$dir/x.sql" "/dev/null" ""
         : > "$dir/wp-config.php"
         parse_wp_config_file "$dir/wp-config.php" >/dev/null 2>&1
     )
     [ -s "$captured/count" ] || { fail "Es wurde kein PHP-Code abgefangen"; return 1; }
-    local f found_dump="false"
+    local f
     for f in "$captured"/code_*.php; do
         command php -l "$f" >/dev/null 2>&1 || { command php -l "$f" 2>&1 | tail -n 3; fail "PHP-Syntaxfehler im übergebenen Code ($(basename "$f"))"; return 1; }
-        if grep -q 'PHP_DUMP_HOST' "$f"; then
-            found_dump="true"
-            grep -q '\$mysqli->real_escape_string((string)\$val)' "$f" || { fail "Im Dumper fehlt der Aufruf \$mysqli->real_escape_string((string)\$val) - Quote-Fehler im Bash-String?"; return 1; }
-            grep -q '\$pdo->quote((string)\$val)' "$f" || { fail "Im Dumper fehlt der Aufruf \$pdo->quote((string)\$val)"; return 1; }
-            if grep -q ' \. ->' "$f"; then fail "Verstümmelter PHP-Code (' . ->') im Dumper"; return 1; fi
-        fi
     done
-    [ "$found_dump" = "true" ] || fail "Dumper-Code wurde nicht abgefangen"
 }
 
 t_parse_db_host() {
@@ -725,31 +717,10 @@ t_roundtrip_mysqldump() {
     return 0
 }
 
-t_roundtrip_php_mysqli() {
-    need_db || return $?
-    need_php || return $?
-    php -r 'exit(extension_loaded("mysqli") ? 0 : 1);' || { skip "PHP ohne mysqli"; return $?; }
-    local dir
-    dir="$(new_workdir rt_mysqli)"
-    { db_env_lines; echo "MYSQLDUMP_BIN='php-fallback'"; } | write_env "$dir" "rtmysqli"
-    roundtrip "$dir" "rtmysqli" "PHP_DUMP_DRIVER=mysqli" || return 1
-    grep -q "PHP-Datenbank-Dumper" "$dir"/log/*.log || { fail "PHP-Dumper wurde laut Log nicht verwendet"; return 1; }
-    unzip -p "$ROUNDTRIP_DUMP_ZIP" | grep -q 'real_escape_string' && { fail "Dump enthält PHP-Code-Fragmente statt Daten"; return 1; }
-    return 0
-}
 
-t_roundtrip_php_pdo() {
-    need_db || return $?
-    need_php || return $?
-    php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);' || { skip "PHP ohne pdo_mysql"; return $?; }
-    local dir
-    dir="$(new_workdir rt_pdo)"
-    { db_env_lines; echo "MYSQLDUMP_BIN='php-fallback'"; } | write_env "$dir" "rtpdo"
-    roundtrip "$dir" "rtpdo" "PHP_DUMP_DRIVER=pdo" || return 1
-}
 
-# Server ohne mysqldump: im nicht-interaktiven Lauf (Cronjob) muss automatisch der PHP-Dumper greifen
-t_roundtrip_automatischer_php_fallback() {
+# Server ohne mysqldump: Der Lauf scheitert laut (Exit-Code 2), es gibt keinen Ersatz mehr (PHP-Dumper seit 3.0.0 entfernt)
+t_ohne_mysqldump_ist_fehler() {
     need_db || return $?
     need_php || return $?
     local dir
@@ -760,20 +731,33 @@ t_roundtrip_automatischer_php_fallback() {
 #!/bin/bash
 cd "$(dirname "$0")" || exit 1
 source ./backup_full_db_files_zip.sh --source-only >/dev/null 2>&1
-find_mysqldump_bin() { [ "${MYSQLDUMP_BIN:-}" = "php-fallback" ] && { echo "php-fallback"; return 0; }; return 1; }
+find_mysqldump_bin() { return 1; }
 overall_exitcode=0
 all_project_json_results=()
 run_backup_for_project "$PWD/.env.rtauto" < /dev/null
 EOF
     create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
-    local before out rc=0
-    before="$(db_fingerprint)"
+    local out rc=0
     out="$(bash "$dir/ohne_mysqldump.sh" 2>&1)" || rc=$?
-    [ "$rc" -eq 0 ] || { printf '%s\n' "$out" | tail -n 12; fail "Lauf ohne mysqldump endete mit $rc"; return 1; }
-    [[ "$out" == *"Weiche automatisch auf integrierten PHP-Datenbank-Dumper aus"* ]] || { fail "Automatischer PHP-Fallback wurde nicht gemeldet"; return 1; }
-    wipe_test_database
-    ( cd "$dir" && printf '1\nja\n' | bash ./backup_full_db_files_zip.sh --restore --project=rtauto >/dev/null 2>&1 ) || { fail "Restore fehlgeschlagen"; return 1; }
-    [ "$before" = "$(db_fingerprint)" ] || fail "Wiederhergestellte Datenbank weicht vom Original ab"
+    [ "$rc" -eq 2 ] || { printf '%s\n' "$out" | tail -n 12; fail "Lauf ohne mysqldump endete mit $rc statt 2"; return 1; }
+    [[ "$out" == *"Ohne mysqldump/mariadb-dump gibt es kein Datenbank-Backup"* ]] || { printf '%s\n' "$out" | tail -n 8; fail "Klare Meldung ohne mysqldump fehlt"; return 1; }
+    ! ls "$dir"/rtauto/*.sql* >/dev/null 2>&1 || { fail "Ohne mysqldump blieb eine Dump-Datei liegen"; return 1; }
+    [ "$(json_get "$dir/status/rtauto.last.json" '$j["status"]')" = "fehler" ] || { fail "Statusdatei meldet keinen Fehler"; return 1; }
+}
+
+# Eine alte Projektdatei mit MYSQLDUMP_BIN='php-fallback': Es wird mysqldump genommen, die Prüfung weist auf die Zeile hin
+t_alte_einstellung_php_fallback() {
+    need_db || return $?
+    local found_bin
+    found_bin="$( set +u; source "$MAIN_SCRIPT" --source-only >/dev/null 2>&1; MYSQLDUMP_BIN=''; find_mysqldump_bin 2>/dev/null || true )"
+    [ -n "$found_bin" ] || { skip "weder mysqldump noch mariadb-dump gefunden"; return $?; }
+    local dir
+    dir="$(new_workdir alt_fallback)"
+    { db_env_lines; echo "MYSQLDUMP_BIN='php-fallback'"; } | write_env "$dir" "altfb"
+    roundtrip "$dir" "altfb" || return 1
+    local out
+    out="$(run_script "$dir" --check --project=altfb 2>&1 || true)"
+    [[ "$out" == *"Den PHP-Dumper gibt es seit 3.0.0 nicht mehr"* ]] || { printf '%s\n' "$out" | tail -n 8; fail "Die Prüfung weist nicht auf die veraltete Zeile hin"; return 1; }
 }
 
 t_db_host_mit_port_und_socket() {
@@ -797,12 +781,6 @@ t_db_host_mit_port_und_socket() {
         rc=0; out="$(run_script "$dir" --project=hsock --scope=db 2>&1)" || rc=$?
         [ "$rc" -eq 0 ] || { printf '%s\n' "$out" | tail -n 8; fail "Backup über Socket (localhost:$socket) per mysqldump endete mit $rc"; return 1; }
 
-        if command -v php >/dev/null 2>&1; then
-            dir="$(new_workdir host_socket_php)"
-            { db_env_lines "localhost:$socket"; echo "MYSQLDUMP_BIN='php-fallback'"; } | write_env "$dir" "hsockphp"
-            rc=0; out="$(run_script "$dir" --project=hsockphp --scope=db 2>&1)" || rc=$?
-            [ "$rc" -eq 0 ] || { printf '%s\n' "$out" | tail -n 8; fail "Backup über Socket per PHP-Dumper endete mit $rc"; return 1; }
-        fi
     fi
     return 0
 }
@@ -993,39 +971,8 @@ t_events_ohne_recht() {
         [ "$(json_get "$dir/status/evdump.last.json" '$j["status"]')" = "ok" ] || { fail "mysqldump ohne Recht EVENT: Status ist nicht ok"; return 1; }
         [[ "$(json_get "$dir/status/evdump.last.json" '$j["hinweise"][0] ?? ""')" == *"Events der Datenbank"*"Recht EVENT fehlt"* ]] || { fail "mysqldump ohne Recht EVENT: Hinweis fehlt in der Statusdatei"; return 1; }
     fi
-    # PHP-Dumper
-    dir="$(new_workdir ev_php)"
-    { arm_env_lines; echo "MYSQLDUMP_BIN='php-fallback'"; } | write_env "$dir" "evphp"
-    rc=0
-    out="$(run_script "$dir" --project=evphp --scope=db 2>&1)" || rc=$?
-    [ "$rc" -eq 0 ] || { printf '%s\n' "$out" | tail -n 12; cat "$dir"/log/*.log | tail -n 8; fail "PHP-Dumper ohne Recht EVENT -> Exit-Code $rc statt 0"; return 1; }
-    grep -q "Events sind mit diesem Datenbankbenutzer nicht lesbar" "$dir"/log/*.log || { fail "PHP-Dumper: Hinweis auf fehlende Events fehlt im Protokoll"; return 1; }
-    local php_dump_text
-    php_dump_text="$(unzip -p "$dir"/evphp/evphp_*.sql.zip)"
-    [[ "$php_dump_text" == *"auftrag_neu"* ]] || { fail "PHP-Dumper ohne Recht EVENT: Trigger fehlt im Dump"; return 1; }
-    [ "$(json_get "$dir/status/evphp.last.json" '$j["status"]')" = "ok" ] || { fail "PHP-Dumper ohne Recht EVENT: Status ist nicht ok"; return 1; }
-    [ "$(json_get "$dir/status/evphp.last.json" 'count($j["warnungen"])')" = "0" ] || { fail "PHP-Dumper ohne Recht EVENT: fehlende Events zählen als Warnung"; return 1; }
-    [[ "$(json_get "$dir/status/evphp.last.json" '$j["hinweise"][0] ?? ""')" == *"Events der Datenbank"*"Recht EVENT fehlt"* ]] || { fail "PHP-Dumper ohne Recht EVENT: Hinweis fehlt in der Statusdatei"; return 1; }
 }
 
-t_php_dump_unlesbare_routine_ist_warnung() {
-    need_db || return $?
-    need_php || return $?
-    create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
-    # EXECUTE lässt den Benutzer die Routinen sehen, aber nicht ihren Quelltext lesen
-    arm_benutzer_anlegen "SELECT, LOCK TABLES, SHOW VIEW, TRIGGER, EVENT, EXECUTE" || { skip "Test-Datenbankbenutzer darf keine Benutzer anlegen"; return $?; }
-    local dir out rc=0
-    dir="$(new_workdir php_warn)"
-    { arm_env_lines; echo "MYSQLDUMP_BIN='php-fallback'"; } | write_env "$dir" "phpwarn"
-    out="$(run_script "$dir" --project=phpwarn --scope=db 2>&1)" || rc=$?
-    [ "$rc" -eq 1 ] || { printf '%s\n' "$out" | tail -n 12; fail "Nicht lesbare Routine -> Exit-Code $rc statt 1 (Warnung)"; return 1; }
-    [[ "$out" == *"konnte nicht alle Routinen, Views, Trigger oder Events lesen"* ]] || { fail "Die Warnung zu fehlenden Objekten fehlt"; return 1; }
-    grep -q "PROCEDURE summe_auftraege konnte nicht gelesen werden" "$dir"/log/*.log || { fail "Die nicht lesbare Prozedur wird im Protokoll nicht benannt"; return 1; }
-    local dump
-    dump="$(unzip -p "$dir"/phpwarn/phpwarn_*.sql.zip)"
-    [[ "$dump" == *"Dump completed"* ]] || { fail "Der Dump ist trotz Warnung nicht abgeschlossen"; return 1; }
-    [[ "$dump" == *"CREATE TABLE \`wp_posts\`"* ]] || fail "Tabellen fehlen im Dump"
-}
 
 t_restore_mit_altem_client() {
     need_db || return $?
@@ -2370,35 +2317,6 @@ t_rsync_scheitert_sftp_gelingt() {
     return 0
 }
 
-t_php_dumper_platte_voll() {
-    need_db || return $?
-    need_php || return $?
-    [ -c /dev/full ] || { skip "/dev/full gibt es hier nicht (z. B. macOS)"; return $?; }
-    create_test_database || { fail "Testdatenbank konnte nicht angelegt werden"; return 1; }
-    local dir rc log
-    dir="$(new_workdir dumpvoll)"
-    log="$dir/dump.log"
-    : > "$log"
-    rc=0
-    (
-        cd "$dir"
-        source "$MAIN_SCRIPT" --source-only
-        parse_db_host "$TEST_DB_HOST"
-        backup_db_via_php "$DB_CONN_HOST" "$DB_CONN_PORT" "$TEST_DB_USER" "$TEST_DB_PASSWORD" "$TEST_DB_NAME" "/dev/full" "$log" "$DB_CONN_SOCKET"
-    ) || rc=$?
-    [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] || { cat "$log"; fail "PHP-Dumper meldet Erfolg (Exit-Code $rc), obwohl kein Byte geschrieben werden konnte"; return 1; }
-    grep -q "Schreiben in die Zieldatei gescheitert" "$log" || { cat "$log"; fail "Meldung zum gescheiterten Schreiben fehlt"; return 1; }
-    # Gegenprobe: In eine normale Datei schreibt derselbe Aufruf einen vollständigen Dump
-    rc=0
-    (
-        cd "$dir"
-        source "$MAIN_SCRIPT" --source-only
-        parse_db_host "$TEST_DB_HOST"
-        backup_db_via_php "$DB_CONN_HOST" "$DB_CONN_PORT" "$TEST_DB_USER" "$TEST_DB_PASSWORD" "$TEST_DB_NAME" "$dir/gut.sql" "$log" "$DB_CONN_SOCKET"
-    ) || rc=$?
-    [ "$rc" -eq 0 ] && tail -n 1 "$dir/gut.sql" | grep -q -- "-- Dump completed" || { cat "$log"; fail "PHP-Dumper schreibt in eine normale Datei keinen vollständigen Dump (Exit-Code $rc)"; return 1; }
-    return 0
-}
 
 # ===========================================================================
 
@@ -2416,14 +2334,12 @@ run_test "Defekte/abgeschnittene Dumps und ZIPs werden erkannt" t_verify_erkennt
 
 echo "--- Teil C: Datenbank sichern und wiederherstellen ---"
 run_test "Roundtrip mit mysqldump/mariadb-dump" t_roundtrip_mysqldump
-run_test "Roundtrip mit PHP-Dumper (mysqli)" t_roundtrip_php_mysqli
-run_test "Roundtrip mit PHP-Dumper (PDO)" t_roundtrip_php_pdo
-run_test "Roundtrip: automatischer PHP-Fallback ohne mysqldump (Cron)" t_roundtrip_automatischer_php_fallback
+run_test "Ohne mysqldump: Fehler (Exit-Code 2), kein Ersatz" t_ohne_mysqldump_ist_fehler
+run_test "Alte Einstellung MYSQLDUMP_BIN='php-fallback': mysqldump wird genommen" t_alte_einstellung_php_fallback
 run_test "PHP-Dateien im Upload-Ordner: erwartet, unbekannt, auffällig; vollständige Liste" t_uploads_php_einstufung
 run_test "DEFINER-Bereinigung: alle Schreibweisen, Daten bleiben unberührt" t_definer_schreibweisen
 run_test "Gescheiterte Nachbearbeitung: Warnung, Dump bleibt vollständig" t_nachbearbeitung_scheitert_ist_warnung
 run_test "Ohne Recht EVENT: Backup läuft, Hinweis statt Abbruch" t_events_ohne_recht
-run_test "PHP-Dumper: nicht lesbare Routine ist eine Warnung" t_php_dump_unlesbare_routine_ist_warnung
 run_test "Restore mit Client ohne Sandbox-Modus (MySQL, ältere MariaDB)" t_restore_mit_altem_client
 run_test "DB-Host mit Port und mit Socket" t_db_host_mit_port_und_socket
 run_test "Falsches DB-Passwort: Exit-Code 2, keine Reste" t_db_fehler_falsches_passwort
@@ -2475,7 +2391,6 @@ run_test "zip scheitert (12, 18): kein Backup, halbes Archiv wird .defekt" t_zip
 run_test "Projektdateien mit Zugangsdaten liegen nicht im Archiv" t_zugangsdaten_nicht_im_archiv
 run_test "Statusdatei wird vollständig geschrieben und ersetzt" t_statusdatei_vollstaendig_geschrieben
 run_test "rsync scheitert, SFTP gelingt: nichts löschen, weder lokal noch entfernt" t_rsync_scheitert_sftp_gelingt
-run_test "PHP-Dumper: volle Platte ist ein Fehler" t_php_dumper_platte_voll
 
 echo
 echo "======================================"

@@ -28,7 +28,7 @@ before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
 # (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='2.7.1'
+SCRIPT_VERSION='3.0.0'
 
 ###
 # BackupScript zum Backup von Websites
@@ -3646,7 +3646,7 @@ function run_restore_for_project() {
         fi
     fi
 
-    # Ein abgeschnittener Dump würde die Datenbank nur zur Hälfte überschreiben. mysqldump und der PHP-Dumper
+    # Ein abgeschnittener Dump würde die Datenbank nur zur Hälfte überschreiben. mysqldump (und der PHP-Dumper bis 2.7.0)
     # schreiben am Ende „-- Dump completed“.
     if [ ! -s "$sql_file_to_import" ] || ! tail -n 5 "$sql_file_to_import" 2>/dev/null | grep -q -- '-- Dump completed'; then
         echo "Fehler: Der Dump ist leer oder unvollständig (am Ende fehlt '-- Dump completed'). Es wird nichts eingespielt." >&2
@@ -4193,18 +4193,16 @@ function run_pre_backup_checks() {
     if [ "${#check_db_names[@]}" -gt 0 ]; then
         local chk_dump_bin=""
         chk_dump_bin="$(find_mysqldump_bin || true)"
-        if [ "$chk_dump_bin" = "php-fallback" ]; then
-            log_check_item "OK" "Datenbank-Dump-Werkzeug: Integrierter PHP-Datenbank-Dumper aktiv (MYSQLDUMP_BIN='php-fallback')" "$log_target"
-            check_ok_count=$((check_ok_count + 1))
-        elif [ -n "$chk_dump_bin" ]; then
+        if [ -n "$chk_dump_bin" ]; then
             log_check_item "OK" "Datenbank-Dump-Werkzeug verfügbar: '$chk_dump_bin'" "$log_target"
             check_ok_count=$((check_ok_count + 1))
-        elif php_mysql_available; then
-            log_check_item "WARN" "'mysqldump' / 'mariadb-dump' nicht gefunden – integrierter PHP-Datenbank-Dumper steht als Fallback bereit" "$log_target" "Bei interaktivem Lauf wird eine dauerhafte Aktivierung angeboten."
-            check_warn_count=$((check_warn_count + 1))
         else
-            log_check_item "ALERT" "Weder 'mysqldump'/'mariadb-dump' noch PHP mit MySQL-Unterstützung gefunden!" "$log_target" "Datenbank-Backups werden mit Exit-Code 127 fehlschlagen."
+            log_check_item "ALERT" "Weder 'mysqldump' noch 'mariadb-dump' gefunden!" "$log_target" "Datenbank-Backups schlagen fehl. Paket 'mariadb-client' bzw. 'mysql-client' installieren oder MYSQLDUMP_BIN in der Projektdatei setzen."
             check_alert_count=$((check_alert_count + 1))
+        fi
+        if [ "${MYSQLDUMP_BIN:-}" = "php-fallback" ]; then
+            log_check_item "WARN" "MYSQLDUMP_BIN='php-fallback' steht noch in der Projektdatei. Den PHP-Dumper gibt es seit 3.0.0 nicht mehr; die Zeile wird ignoriert." "$log_target"
+            check_warn_count=$((check_warn_count + 1))
         fi
     fi
 
@@ -4886,11 +4884,9 @@ function php_mysql_available() {
 
 # Sucht nach einem verfügbaren mysqldump- oder mariadb-dump-Binary (inkl. gängiger Sonderpfade)
 function find_mysqldump_bin() {
+    # „php-fallback“ (alter PHP-Dumper, bis 2.7.0) gilt als nicht gesetzt: Dann wird mysqldump gesucht.
     local configured="${MYSQLDUMP_BIN:-}"
-    if [ "$configured" = "php-fallback" ]; then
-        echo "php-fallback"
-        return 0
-    fi
+    [ "$configured" = "php-fallback" ] && configured=""
     if [ -n "$configured" ] && [ -x "$configured" ]; then
         echo "$configured"
         return 0
@@ -4926,410 +4922,6 @@ function find_mysqldump_bin() {
     done
 
     return 1
-}
-
-# Erstellt einen mysqldump-kompatiblen SQL-Dump über PHP (mysqli / PDO_MySQL), falls mysqldump fehlt
-function backup_db_via_php() {
-    local db_host="$1"
-    local db_port="$2"
-    local db_user="$3"
-    local db_password="$4"
-    local db_name="$5"
-    local sql_file="$6"
-    local log_target="$7"
-    local db_socket="${8:-}"
-
-    php_mysql_available || return 127
-
-    # PHP_DUMP_DRIVER (optional, 'mysqli' oder 'pdo') erzwingt einen Treiber - wird von der Testsuite genutzt
-    MYSQL_PWD="$db_password" \
-    PHP_DUMP_HOST="$db_host" \
-    PHP_DUMP_PORT="${db_port:-3306}" \
-    PHP_DUMP_SOCKET="$db_socket" \
-    PHP_DUMP_DRIVER="${PHP_DUMP_DRIVER:-}" \
-    PHP_DUMP_USER="$db_user" \
-    PHP_DUMP_DB="$db_name" \
-    PHP_DUMP_OUT="$sql_file" \
-    php_cli -r '
-        $host = getenv("PHP_DUMP_HOST");
-        $port = (int)(getenv("PHP_DUMP_PORT") ?: 3306);
-        $user = getenv("PHP_DUMP_USER");
-        $pass = getenv("MYSQL_PWD");
-        $db   = getenv("PHP_DUMP_DB");
-        $out  = getenv("PHP_DUMP_OUT");
-        $sock = (string)getenv("PHP_DUMP_SOCKET");
-        $driver = strtolower((string)getenv("PHP_DUMP_DRIVER"));
-        $useMysqli = extension_loaded("mysqli") && $driver !== "pdo";
-        if ($driver === "mysqli" && !extension_loaded("mysqli")) {
-            fwrite(STDERR, "PHP-Dumper: Treiber mysqli angefordert, aber nicht verfügbar\n");
-            exit(1);
-        }
-
-        // Wert als SQL-Literal: NULL, Hex-Literal für Binärdaten (kein gültiges UTF-8), sonst maskierter String
-        $isBinary = function($val) {
-            return $val !== "" && preg_match("//u", $val) !== 1;
-        };
-
-        // Jeder Schreibvorgang wird geprüft. Ist die Platte voll oder das Kontingent erreicht, endet der Dump
-        // sofort mit einem Fehler, statt still weiterzulaufen und am Ende wie ein vollständiger Dump auszusehen.
-        function schreiben($fh, $s) {
-            $len = strlen($s);
-            $weg = 0;
-            while ($weg < $len) {
-                $n = @fwrite($fh, $weg === 0 ? $s : substr($s, $weg));
-                if ($n === false || $n === 0) {
-                    fwrite(STDERR, "PHP-Dumper: Schreiben in die Zieldatei gescheitert (Platte voll oder Kontingent erreicht?)\n");
-                    exit(1);
-                }
-                $weg += $n;
-            }
-        }
-
-        $fh = @fopen($out, "wb");
-        if (!$fh) {
-            fwrite(STDERR, "PHP-Dumper: Zieldatei nicht beschreibbar: $out\n");
-            exit(1);
-        }
-
-        $writeHeader = function($serverVer) use ($fh, $host, $db) {
-            schreiben($fh, "-- MySQL dump (PHP Fallback)\n");
-            schreiben($fh, "-- Host: $host    Database: $db\n");
-            schreiben($fh, "-- Server version: $serverVer\n");
-            schreiben($fh, "-- ------------------------------------------------------\n\n");
-            schreiben($fh, "SET NAMES utf8mb4;\n");
-            schreiben($fh, "SET FOREIGN_KEY_CHECKS=0;\n");
-            schreiben($fh, "SET SQL_MODE=\x27NO_AUTO_VALUE_ON_ZERO\x27;\n\n");
-        };
-
-        if ($useMysqli) {
-            mysqli_report(MYSQLI_REPORT_OFF);
-            $mysqli = ($sock !== "") ? @new mysqli($host, $user, $pass, $db, $port, $sock) : @new mysqli($host, $user, $pass, $db, $port);
-            if ($mysqli->connect_errno) {
-                fwrite(STDERR, "PHP-Dumper (mysqli) Verbindungsfehler: " . $mysqli->connect_error . "\n");
-                fclose($fh);
-                exit(1);
-            }
-            $mysqli->set_charset("utf8mb4");
-            $writeHeader($mysqli->server_info);
-
-            $tables = [];
-            $views = [];
-            $res = $mysqli->query("SHOW FULL TABLES");
-            if (!$res) {
-                fwrite(STDERR, "PHP-Dumper: SHOW FULL TABLES fehlgeschlagen: " . $mysqli->error . "\n");
-                fclose($fh);
-                exit(1);
-            }
-            while ($row = $res->fetch_row()) {
-                if (isset($row[1]) && strtoupper($row[1]) === "VIEW") {
-                    $views[] = $row[0];
-                } else {
-                    $tables[] = $row[0];
-                }
-            }
-            $res->free();
-
-            foreach ($tables as $tbl) {
-                $qTbl = "`" . str_replace("`", "``", $tbl) . "`";
-                $cr = $mysqli->query("SHOW CREATE TABLE $qTbl");
-                if (!$cr || !($crRow = $cr->fetch_row())) {
-                    fwrite(STDERR, "PHP-Dumper: SHOW CREATE TABLE $qTbl fehlgeschlagen: " . $mysqli->error . "\n");
-                    fclose($fh);
-                    exit(1);
-                }
-                schreiben($fh, "DROP TABLE IF EXISTS $qTbl;\n");
-                schreiben($fh, $crRow[1] . ";\n\n");
-                $cr->free();
-
-                $dataRes = $mysqli->query("SELECT * FROM $qTbl", MYSQLI_USE_RESULT);
-                if (!$dataRes) {
-                    fwrite(STDERR, "PHP-Dumper: SELECT * FROM $qTbl fehlgeschlagen: " . $mysqli->error . "\n");
-                    fclose($fh);
-                    exit(1);
-                }
-                $fields = $dataRes->fetch_fields();
-                $batch = [];
-                $batchBytes = 0;
-                while ($row = $dataRes->fetch_row()) {
-                    $vals = [];
-                    foreach ($row as $idx => $val) {
-                        if ($val === null) {
-                            $vals[] = "NULL";
-                        } elseif ($fields[$idx]->type === 16 && ctype_digit((string)$val)) {
-                            // BIT-Spalten liefert mysqli als Dezimalzahl - als Zahl (nicht als String) schreiben
-                            $vals[] = (string)$val;
-                        } elseif ($isBinary((string)$val)) {
-                            $vals[] = "0x" . bin2hex((string)$val);
-                        } else {
-                            // ACHTUNG: Dieser PHP-Code steht in einem einfach gequoteten Bash-String.
-                            // Ein einzelnes Hochkomma muss deshalb als \x27 geschrieben werden - niemals direkt!
-                            $vals[] = "\x27" . $mysqli->real_escape_string((string)$val) . "\x27";
-                        }
-                    }
-                    $tuple = "(" . implode(",", $vals) . ")";
-                    $batch[] = $tuple;
-                    $batchBytes += strlen($tuple);
-                    if (count($batch) >= 100 || $batchBytes >= 524288) {
-                        schreiben($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
-                        $batch = [];
-                        $batchBytes = 0;
-                    }
-                }
-                if (count($batch) > 0) {
-                    schreiben($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
-                }
-                schreiben($fh, "\n");
-                $dataRes->free();
-            }
-
-            // Einheitlicher Zugriff für den gemeinsamen Teil weiter unten (Routinen, Views, Trigger, Events)
-            $abfrage = function($sql) use ($mysqli) {
-                $r = $mysqli->query($sql);
-                if ($r === false) { return null; }
-                if ($r === true) { return []; }
-                $rows = [];
-                while ($row = $r->fetch_assoc()) { $rows[] = $row; }
-                $r->free();
-                return $rows;
-            };
-            $letzterFehler = function() use ($mysqli) { return (string)$mysqli->error; };
-        } else {
-            try {
-                $dsn = ($sock !== "")
-                    ? "mysql:unix_socket=$sock;dbname=$db;charset=utf8mb4"
-                    : "mysql:host=$host;port=$port;dbname=$db;charset=utf8mb4";
-                $pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-            } catch (Throwable $e) {
-                fwrite(STDERR, "PHP-Dumper (PDO) Verbindungsfehler: " . $e->getMessage() . "\n");
-                fclose($fh);
-                exit(1);
-            }
-            $ver = (string)$pdo->getAttribute(PDO::ATTR_SERVER_VERSION);
-            $writeHeader($ver);
-
-            $tables = [];
-            $views = [];
-            foreach ($pdo->query("SHOW FULL TABLES", PDO::FETCH_NUM) as $row) {
-                if (isset($row[1]) && strtoupper($row[1]) === "VIEW") {
-                    $views[] = $row[0];
-                } else {
-                    $tables[] = $row[0];
-                }
-            }
-
-            foreach ($tables as $tbl) {
-                $qTbl = "`" . str_replace("`", "``", $tbl) . "`";
-                $crRow = $pdo->query("SHOW CREATE TABLE $qTbl", PDO::FETCH_NUM)->fetch();
-                schreiben($fh, "DROP TABLE IF EXISTS $qTbl;\n");
-                schreiben($fh, $crRow[1] . ";\n\n");
-
-                $stmt = $pdo->query("SELECT * FROM $qTbl", PDO::FETCH_NUM);
-                // BIT-Spalten liefert PDO als Dezimalzahl - diese müssen als Zahl (nicht als String) geschrieben werden
-                $bitCols = [];
-                for ($c = 0; $c < $stmt->columnCount(); $c++) {
-                    $meta = @$stmt->getColumnMeta($c);
-                    if (is_array($meta) && isset($meta["native_type"]) && strtoupper((string)$meta["native_type"]) === "BIT") {
-                        $bitCols[$c] = true;
-                    }
-                }
-                $batch = [];
-                $batchBytes = 0;
-                while ($row = $stmt->fetch()) {
-                    $vals = [];
-                    foreach ($row as $idx => $val) {
-                        if ($val === null) {
-                            $vals[] = "NULL";
-                        } elseif (isset($bitCols[$idx]) && ctype_digit((string)$val)) {
-                            $vals[] = (string)$val;
-                        } elseif ($isBinary((string)$val)) {
-                            $vals[] = "0x" . bin2hex((string)$val);
-                        } else {
-                            $vals[] = $pdo->quote((string)$val);
-                        }
-                    }
-                    $tuple = "(" . implode(",", $vals) . ")";
-                    $batch[] = $tuple;
-                    $batchBytes += strlen($tuple);
-                    if (count($batch) >= 100 || $batchBytes >= 524288) {
-                        schreiben($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
-                        $batch = [];
-                        $batchBytes = 0;
-                    }
-                }
-                if (count($batch) > 0) {
-                    schreiben($fh, "INSERT INTO $qTbl VALUES " . implode(",", $batch) . ";\n");
-                }
-                schreiben($fh, "\n");
-            }
-
-            $pdoFehler = "";
-            $abfrage = function($sql) use ($pdo, &$pdoFehler) {
-                try {
-                    $st = $pdo->query($sql);
-                    return $st->columnCount() > 0 ? $st->fetchAll(PDO::FETCH_ASSOC) : [];
-                } catch (Throwable $e) {
-                    $pdoFehler = $e->getMessage();
-                    return null;
-                }
-            };
-            $letzterFehler = function() use (&$pdoFehler) { return (string)$pdoFehler; };
-        }
-
-        // ------------------------------------------------------------------------------------------
-        // Routinen, Views, Trigger und Events (für beide Treiber gleich).
-        // Reihenfolge: Tabellen und Daten stehen schon im Dump. Danach Prozeduren/Funktionen, dann Views,
-        // dann Trigger (erst nach den Daten, sonst würden sie beim Einspielen der INSERTs auslösen), dann Events.
-        // Ein Objekt, das sich nicht lesen lässt, fehlt im Backup: Das wird gemeldet und führt zu Exit-Code 3
-        // (das Hauptskript wertet den Lauf dann als Warnung).
-        // ------------------------------------------------------------------------------------------
-        $warnungen = 0;
-        $eventsFehlen = false;
-        $warn = function($text) use (&$warnungen) {
-            $warnungen++;
-            fwrite(STDERR, "PHP-Dumper WARNUNG: $text\n");
-        };
-        $qn = function($name) { return "`" . str_replace("`", "``", (string)$name) . "`"; };
-        $lit = function($val) { return "\x27" . str_replace(["\\", "\x27"], ["\\\\", "\x27\x27"], (string)$val) . "\x27"; };
-        $istName = function($val) { return is_string($val) && preg_match("/^[A-Za-z0-9_]+$/", $val) === 1; };
-
-        // Schreibt eine CREATE-Anweisung mit den Sitzungseinstellungen, unter denen das Objekt angelegt wurde.
-        // Der Rumpf enthält Semikolons, deshalb ein eigenes Trennzeichen, das im Text nicht vorkommt.
-        $block = function($createSql, $zeile, $mitZeitzone) use ($fh, $lit, $istName) {
-            $delim = ";;";
-            foreach ([";;", "//", "\$\$", "@@ENDE@@"] as $kandidat) {
-                if (strpos($createSql, $kandidat) === false) { $delim = $kandidat; break; }
-            }
-            $zone = $mitZeitzone ? (string)($zeile["time_zone"] ?? "") : "";
-            schreiben($fh, "SET @alt_sql_mode=@@sql_mode, @alt_cs_client=@@character_set_client, @alt_cs_results=@@character_set_results, @alt_col_conn=@@collation_connection" . ($zone !== "" ? ", @alt_time_zone=@@time_zone" : "") . ";\n");
-            schreiben($fh, "SET sql_mode=" . $lit($zeile["sql_mode"] ?? "") . ";\n");
-            if ($istName($zeile["character_set_client"] ?? null)) {
-                schreiben($fh, "SET character_set_client=" . $zeile["character_set_client"] . ", character_set_results=" . $zeile["character_set_client"] . ";\n");
-            }
-            if ($istName($zeile["collation_connection"] ?? null)) {
-                schreiben($fh, "SET collation_connection=" . $zeile["collation_connection"] . ";\n");
-            }
-            if ($zone !== "") {
-                schreiben($fh, "SET time_zone=" . $lit($zone) . ";\n");
-            }
-            schreiben($fh, "DELIMITER $delim\n" . $createSql . " $delim\nDELIMITER ;\n");
-            schreiben($fh, "SET sql_mode=@alt_sql_mode, character_set_client=@alt_cs_client, character_set_results=@alt_cs_results, collation_connection=@alt_col_conn" . ($zone !== "" ? ", time_zone=@alt_time_zone" : "") . ";\n\n");
-        };
-
-        // Prozeduren und Funktionen
-        foreach (["PROCEDURE" => "Create Procedure", "FUNCTION" => "Create Function"] as $art => $spalte) {
-            $liste = $abfrage("SHOW $art STATUS WHERE Db = " . $lit($db));
-            if ($liste === null) {
-                $warn("Liste der Routinen ($art) nicht lesbar: " . $letzterFehler());
-                continue;
-            }
-            foreach ($liste as $z) {
-                $name = (string)$z["Name"];
-                $cr = $abfrage("SHOW CREATE $art " . $qn($name));
-                $text = ($cr !== null && isset($cr[0][$spalte])) ? (string)$cr[0][$spalte] : "";
-                if ($text === "") {
-                    $warn("$art $name konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
-                    continue;
-                }
-                schreiben($fh, "DROP $art IF EXISTS " . $qn($name) . ";\n");
-                $block($text, $cr[0], false);
-            }
-        }
-
-        // Views. Eine View kann auf einer anderen aufbauen, und der Name sagt nichts über die Reihenfolge.
-        // Deshalb zuerst für jede View einen Platzhalter mit denselben Spaltennamen anlegen und danach
-        // jeden Platzhalter durch die echte View ersetzen (so macht es auch mysqldump).
-        $viewTexte = [];
-        foreach ($views as $vw) {
-            $cr = $abfrage("SHOW CREATE VIEW " . $qn($vw));
-            $text = ($cr !== null && isset($cr[0]["Create View"])) ? (string)$cr[0]["Create View"] : "";
-            if ($text === "") {
-                $warn("View $vw konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
-                continue;
-            }
-            $spalten = [];
-            $sp = $abfrage("SHOW COLUMNS FROM " . $qn($vw));
-            if (is_array($sp)) {
-                foreach ($sp as $spZeile) { $spalten[] = "1 AS " . $qn($spZeile["Field"]); }
-            }
-            $viewTexte[$vw] = [$text, $spalten];
-        }
-        foreach ($viewTexte as $vw => $teile) {
-            schreiben($fh, "DROP VIEW IF EXISTS " . $qn($vw) . ";\n");
-            if ($teile[1]) {
-                schreiben($fh, "CREATE VIEW " . $qn($vw) . " AS SELECT " . implode(", ", $teile[1]) . ";\n");
-            }
-        }
-        if ($viewTexte) { schreiben($fh, "\n"); }
-        foreach ($viewTexte as $vw => $teile) {
-            schreiben($fh, "DROP VIEW IF EXISTS " . $qn($vw) . ";\n");
-            schreiben($fh, $teile[0] . ";\n\n");
-        }
-
-        // Trigger, je Tabelle in der Reihenfolge, in der sie auslösen
-        $liste = $abfrage("SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = " . $lit($db) . " ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER, TRIGGER_NAME");
-        if ($liste === null) {
-            // Ältere Server kennen ACTION_ORDER nicht
-            $liste = $abfrage("SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = " . $lit($db) . " ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME");
-        }
-        if ($liste === null) {
-            $warn("Liste der Trigger nicht lesbar: " . $letzterFehler());
-            $liste = [];
-        }
-        foreach ($liste as $z) {
-            $name = (string)$z["n"];
-            $cr = $abfrage("SHOW CREATE TRIGGER " . $qn($name));
-            $text = ($cr !== null && isset($cr[0]["SQL Original Statement"])) ? (string)$cr[0]["SQL Original Statement"] : "";
-            if ($text === "") {
-                $warn("Trigger $name konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
-                continue;
-            }
-            schreiben($fh, "DROP TRIGGER IF EXISTS " . $qn($name) . ";\n");
-            $block($text, $cr[0], false);
-        }
-
-        // Events. Ohne das Recht EVENT lässt sich nicht einmal feststellen, ob es welche gibt:
-        // Das ist ein Hinweis, keine Warnung (mysqldump verhält sich ohne das Recht genauso).
-        $liste = $abfrage("SHOW EVENTS WHERE Db = " . $lit($db));
-        if ($liste === null) {
-            fwrite(STDERR, "PHP-Dumper Hinweis: Events sind mit diesem Datenbankbenutzer nicht lesbar (Recht EVENT fehlt) und werden nicht gesichert.\n");
-            $eventsFehlen = true;
-            $liste = [];
-        }
-        foreach ($liste as $z) {
-            $name = (string)$z["Name"];
-            $cr = $abfrage("SHOW CREATE EVENT " . $qn($name));
-            $text = ($cr !== null && isset($cr[0]["Create Event"])) ? (string)$cr[0]["Create Event"] : "";
-            if ($text === "") {
-                $warn("Event $name konnte nicht gelesen werden (fehlende Rechte?) und fehlt im Backup");
-                continue;
-            }
-            schreiben($fh, "DROP EVENT IF EXISTS " . $qn($name) . ";\n");
-            $block($text, $cr[0], true);
-        }
-
-        schreiben($fh, "SET FOREIGN_KEY_CHECKS=1;\n");
-        schreiben($fh, "-- Dump completed on " . date("Y-m-d H:i:s") . "\n");
-        if (!fflush($fh) || !fclose($fh)) {
-            fwrite(STDERR, "PHP-Dumper: Die Zieldatei konnte nicht vollständig auf die Platte geschrieben werden\n");
-            exit(1);
-        }
-        // 3: Objekte fehlen; 4: nur die Events fehlen (Recht EVENT); 5: beides.
-        exit(($warnungen > 0 ? 3 : 0) + ($eventsFehlen ? ($warnungen > 0 ? 2 : 4) : 0));
-    ' 2>> "$log_target"
-    local php_dump_rc=$?
-    # Exit-Code 3: Der Dump ist geschrieben, aber mindestens ein Objekt (Routine, View, Trigger, Event) fehlt darin.
-    # Exit-Code 4: Events ließen sich nicht lesen (Recht EVENT fehlt). Das ist ein Hinweis, keine Warnung. 5: beides.
-    if [ "$php_dump_rc" -eq 4 ] || [ "$php_dump_rc" -eq 5 ]; then
-        DB_EVENTS_FEHLEN="true"
-    fi
-    if [ "$php_dump_rc" -eq 3 ] || [ "$php_dump_rc" -eq 5 ]; then
-        PHP_DUMP_UNVOLLSTAENDIG="true"
-        return 0
-    fi
-    if [ "$php_dump_rc" -eq 4 ]; then
-        return 0
-    fi
-    return "$php_dump_rc"
 }
 
 # Ersetzt in einem SQL-Dump feste Besitzer (DEFINER=benutzer@host) durch DEFINER=CURRENT_USER, damit sich der Dump
@@ -5391,7 +4983,6 @@ function backup_db() {
     local sql_file="$db_dateiname$db_dateiendung"
 
     created_db_dump_file=""
-    PHP_DUMP_UNVOLLSTAENDIG="false"
     DB_EVENTS_FEHLEN="false"
 
     # Datenbanken sichern
@@ -5409,11 +5000,7 @@ function backup_db() {
         dump_bin="$(find_mysqldump_bin || true)"
         local dump_status=127
 
-        if [ "$dump_bin" = "php-fallback" ]; then
-            echo "  -> Verwende integrierten PHP-Datenbank-Dumper (MYSQLDUMP_BIN='php-fallback')." | tee -a "$log_file_name"
-            backup_db_via_php "$db_host_clean" "$db_port_num" "$db_user" "$db_password" "$db_name" "$sql_file" "$log_file_name" "$db_socket"
-            dump_status=$?
-        elif [ -n "$dump_bin" ]; then
+        if [ -n "$dump_bin" ]; then
             local mysqldump_opts=(
                 "--single-transaction"
                 "--quick"
@@ -5471,35 +5058,12 @@ function backup_db() {
             if [ -t 0 ] && [ "$cli_json" != "true" ] && [ "$cli_quiet" != "true" ]; then
                 echo
                 echo "Möchten Sie das Problem direkt beheben?"
-                if php_mysql_available; then
-                    echo "  1) Integrierten PHP-Datenbank-Dumper aktivieren & in Projekt-Konfiguration speichern (empfohlen)"
-                    echo "  2) Integrierten PHP-Datenbank-Dumper nur für diesen Lauf verwenden"
-                    echo "  3) Eigenen Pfad zu mysqldump/mariadb-dump eingeben"
-                    echo "  0) Abbrechen"
-                    read -rp "Auswahl [1]: " mysql_fix_choice
-                    mysql_fix_choice="${mysql_fix_choice:-1}"
-                else
-                    echo "  3) Eigenen Pfad zu mysqldump/mariadb-dump eingeben"
-                    echo "  0) Abbrechen (Hinweis: Paket 'mariadb-client' oder 'mysql-client' installieren)"
-                    read -rp "Auswahl [0]: " mysql_fix_choice
-                    mysql_fix_choice="${mysql_fix_choice:-0}"
-                fi
+                echo "  3) Eigenen Pfad zu mysqldump/mariadb-dump eingeben"
+                echo "  0) Abbrechen (Hinweis: Paket 'mariadb-client' oder 'mysql-client' installieren)"
+                read -rp "Auswahl [0]: " mysql_fix_choice
+                mysql_fix_choice="${mysql_fix_choice:-0}"
 
                 case "$mysql_fix_choice" in
-                    1|2)
-                        if php_mysql_available; then
-                            if [ "$mysql_fix_choice" = "1" ] && [ -n "$env_file_ref" ] && [ -f "$env_file_ref" ]; then
-                                set_env_config_key "$env_file_ref" "MYSQLDUMP_BIN" "php-fallback"
-                                MYSQLDUMP_BIN="php-fallback"
-                                echo "  -> MYSQLDUMP_BIN='php-fallback' in '$env_file_ref' gespeichert." | tee -a "$log_file_name"
-                            else
-                                MYSQLDUMP_BIN="php-fallback"
-                            fi
-                            echo "  -> Starte Datenbank-Sicherung über PHP-Fallback ..." | tee -a "$log_file_name"
-                            backup_db_via_php "$db_host_clean" "$db_port_num" "$db_user" "$db_password" "$db_name" "$sql_file" "$log_file_name" "$db_socket"
-                            dump_status=$?
-                        fi
-                        ;;
                     3)
                         read -rp "Vollständiger Pfad zu mysqldump/mariadb-dump: " custom_dump_bin
                         if [ -n "$custom_dump_bin" ] && [ -x "$custom_dump_bin" ]; then
@@ -5532,10 +5096,12 @@ function backup_db() {
                         fi
                         ;;
                 esac
-            elif php_mysql_available; then
-                echo "  -> Nicht-interaktiver Modus: Weiche automatisch auf integrierten PHP-Datenbank-Dumper aus ..." | tee -a "$log_file_name"
-                backup_db_via_php "$db_host_clean" "$db_port_num" "$db_user" "$db_password" "$db_name" "$sql_file" "$log_file_name" "$db_socket"
-                dump_status=$?
+            else
+                echo "  Ohne mysqldump/mariadb-dump gibt es kein Datenbank-Backup. Paket 'mariadb-client' oder 'mysql-client'" | tee -a "$log_file_name" >&2
+                echo "  installieren oder den Pfad als MYSQLDUMP_BIN in der Projektdatei eintragen." | tee -a "$log_file_name" >&2
+            fi
+            if [ "${MYSQLDUMP_BIN:-}" = "php-fallback" ]; then
+                echo "  Hinweis: MYSQLDUMP_BIN='php-fallback' in der Projektdatei: Den PHP-Dumper gibt es seit 3.0.0 nicht mehr." | tee -a "$log_file_name" >&2
             fi
         fi
 
@@ -5548,11 +5114,6 @@ function backup_db() {
         echo "Datenbankdump erfolgreich erstellt: $sql_file" | tee -a "$log_file_name"
         echo
 
-        if [ "$PHP_DUMP_UNVOLLSTAENDIG" = "true" ]; then
-            echo "Warnung: Der PHP-Datenbank-Dumper konnte nicht alle Routinen, Views, Trigger oder Events lesen (siehe Meldungen oben im Protokoll)." | tee -a "$log_file_name" >&2
-            echo "  Tabellen und Daten sind gesichert, die genannten Objekte fehlen im Backup." | tee -a "$log_file_name" >&2
-            return_value=1
-        fi
 
         echo "Nachbearbeiten der Sicherung von $sql_file ..." | tee -a "$log_file_name"
         if sql_dump_definer_bereinigen "$sql_file"; then

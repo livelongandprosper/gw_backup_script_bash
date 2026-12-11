@@ -28,7 +28,7 @@ before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
 # (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='3.0.0'
+SCRIPT_VERSION='3.1.0'
 
 ###
 # BackupScript zum Backup von Websites
@@ -96,6 +96,7 @@ check_mode='false'
 test_remote_mode='false'
 cli_scan_wp='false'
 cli_scan_wp_path=''
+cli_size_mode='false'
 cli_json='false'
 cli_quiet='false'
 retention_dry_run='false'
@@ -124,6 +125,9 @@ for cli_arg in "$@"; do
             ;;
         --test-remote)
             test_remote_mode='true'
+            ;;
+        --size|--disk-usage)
+            cli_size_mode='true'
             ;;
         --scan-wp)
             cli_scan_wp='true'
@@ -177,6 +181,7 @@ for cli_arg in "$@"; do
             echo "  --restore               Datenbank aus vorhandenem Backup wiederherstellen (interaktiv)."
             echo "  --check|--pre-check     Pre-Backup & Sicherheitsprüfungen für das Projekt durchführen."
             echo "  --test-remote           Testet konfigurierte SFTP- und rsync-Verbindungen für das Projekt."
+            echo "  --size                  Analysiert Projekt-Datengröße mit Clustern, größten Ordnern & Dateien."
             echo "  --scan-wp[=<ordner>]    Sucht nach WordPress-Installationen (Standard: ..) und richtet .env ein."
             echo "  --json                  Gibt am Ende den Laufstatus als JSON auf stdout aus."
             echo "                          Fortschritts- und Logausgaben werden nach stderr umgeleitet."
@@ -3333,10 +3338,11 @@ function run_setup_assistant() {
     fi
 
     if [ -n "$source_files_dir" ] && [ -d "$source_files_dir" ]; then
-        read -rp "Größe dieses Ordners anzeigen? Kann bei großen Ordnern etwas dauern (j/N): " show_folder_size
+        read -rp "Größe dieses Ordners analysieren (Cluster, größte Ordner & Dateien)? Kann bei großen Ordnern etwas dauern (j/N): " show_folder_size
         if [[ "$show_folder_size" =~ ^[jJyY]$ ]]; then
-            echo "Ermittle Ordnergröße ..."
-            du -sh "$source_files_dir" 2>/dev/null
+            echo "Analysiere Ordnergröße und Speicher-Cluster ..."
+            SOURCE_FILES_DIR_IGNORE=("${source_files_dir_ignore_patterns[@]}")
+            analyze_directory_storage "$source_files_dir" "false"
         fi
     fi
 
@@ -3760,60 +3766,860 @@ function show_project_overview() {
     echo
 }
 
-# Zeigt die Größe des Website-Ordners sowie der bisherigen Backups eines Projekts an
-function show_project_data_size() {
-    local size_env_file
-    if [ "${#env_files[@]}" -eq 1 ]; then
-        size_env_file="${env_files[0]}"
-    else
-        echo "======================================"
-        echo "Für welches Projekt soll die Datengröße angezeigt werden?"
-        local size_index=1
-        local existing_env_file
-        for existing_env_file in "${env_files[@]}"; do
-            echo "  $size_index) $(project_name_from_env_file "$existing_env_file")"
-            size_index=$((size_index + 1))
-        done
-        echo "======================================"
-        read -rp "Projekt auswählen (Nummer): " size_choice
-        if ! is_valid_project_selection "$size_choice" "${#env_files[@]}"; then
-            echo "Ungültige Auswahl." >&2
-            return 1
-        fi
-        size_env_file="${env_files[$((10#$size_choice - 1))]}"
-    fi
+# Streamt "<Dateigröße_in_Bytes>\t<Dateipfad>" für alle regulären Dateien unterhalb eines Ordners (portabel GNU/BSD)
+function stream_directory_file_sizes() {
+    local target_dir="${1%/}"
+    [ -z "$target_dir" ] && target_dir="/"
+    [ -d "$target_dir" ] || return 1
 
-    if [ -z "$size_env_file" ]; then
-        echo "Ungültige Auswahl." >&2
+    local scan_root="${target_dir}/"
+    [ "$target_dir" = "/" ] && scan_root="/"
+
+    if find "$target_dir" -maxdepth 0 -printf '' >/dev/null 2>&1; then
+        { find "$scan_root" -type f -printf '%s\t%p\n' 2>/dev/null || true; }
+    elif stat -f '%z' "$target_dir" >/dev/null 2>&1 && printf '' | xargs -0 echo >/dev/null 2>&1; then
+        { find "$scan_root" -type f -print0 2>/dev/null || true; } | { xargs -0 stat -f $'%z\t%N' 2>/dev/null || true; }
+    elif stat -c '%s' "$target_dir" >/dev/null 2>&1 && printf '' | xargs -0 echo >/dev/null 2>&1; then
+        { find "$scan_root" -type f -print0 2>/dev/null || true; } | { xargs -0 stat -c $'%s\t%n' 2>/dev/null || true; }
+    else
+        { find "$scan_root" -type f -exec ls -ln {} + 2>/dev/null || true; } | awk '
+            NF >= 9 && $5 ~ /^[0-9]+$/ {
+                sz = $5
+                line = $0
+                sub(/^[[:space:]]*/, "", line)
+                for (i = 1; i <= 8; i++) {
+                    sub(/^[^[:space:]]+[[:space:]]+/, "", line)
+                }
+                printf "%s\t%s\n", sz, line
+            }
+        '
+    fi
+}
+
+# Analysiert einen Ordner in einem einzigen Durchlauf: Gesamtgröße, Ausschlüsse, Bereichs-Cluster,
+# Dateityp-Cluster, geclusterter Verzeichnisbaum, Top-Ordner nach direktem Inhalt und Top-Einzeldateien.
+# Parameter: $1 = Quellordner, $2 = "true" für JSON-Ausgabe via SIZE_STORAGE_JSON
+function analyze_directory_storage() {
+    local target_dir="${1%/}"
+    local want_json="${2:-false}"
+    SIZE_STORAGE_JSON=""
+
+    [ -z "$target_dir" ] && target_dir="/"
+    if [ ! -d "$target_dir" ]; then
+        echo "  Ordner existiert nicht: '$target_dir'" >&2
         return 1
     fi
 
-    local size_project_name
-    size_project_name="$(project_name_from_env_file "$size_env_file")"
+    # Belegung auf Datenträger per du -sk ermitteln (portabel auf BSD/macOS und GNU/Linux)
+    local disk_kb="0"
+    local disk_bytes="0"
+    if command -v du >/dev/null 2>&1; then
+        disk_kb="$(du -sk "$target_dir" 2>/dev/null | awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}')"
+        [ -z "$disk_kb" ] && disk_kb="0"
+        disk_bytes=$((10#$disk_kb * 1024))
+    fi
 
-    reset_project_config_variables
-    # shellcheck source=/dev/null
-    source "$size_env_file"
-
-    echo
-    echo "======================================"
-    echo "Datengröße für Projekt '$size_project_name'"
-    echo "======================================"
-    if [ -n "$SOURCE_FILES_DIR" ] && [ -d "$SOURCE_FILES_DIR" ]; then
-        echo "Website-Ordner ($SOURCE_FILES_DIR):"
-        du -sh "$SOURCE_FILES_DIR" 2>/dev/null
+    # WordPress-Erkennung für gezielte Bereichs-Cluster (Backups, Caches, Uploads, Plugins, Themes, Core)
+    local is_wp=0
+    local wp_prefix=""
+    if [ -d "$target_dir/wp-content" ] || [ -f "$target_dir/wp-config.php" ]; then
+        is_wp=1
+        wp_prefix=""
     else
-        echo "Website-Ordner ist nicht konfiguriert oder existiert nicht."
+        local wp_cfg_cand=""
+        wp_cfg_cand="$(find_wp_config_in_path "$target_dir" 2>/dev/null || true)"
+        if [ -n "$wp_cfg_cand" ]; then
+            local wp_root_cand
+            wp_root_cand="$(dirname "$wp_cfg_cand")"
+            if [ -d "$wp_root_cand/wp-content" ]; then
+                is_wp=1
+                if [ "$wp_root_cand" != "$target_dir" ]; then
+                    if [ "$target_dir" = "/" ]; then
+                        wp_prefix="${wp_root_cand#/}/"
+                    else
+                        wp_prefix="${wp_root_cand#"${target_dir}"/}/"
+                    fi
+                fi
+            fi
+        fi
     fi
 
-    local size_basis="${PROJEKT_BASIS_DATEINAME:-$size_project_name}"
-    local size_backup_dir="$basename/$size_basis/"
-    if [ -d "$size_backup_dir" ]; then
-        echo "Bisherige Backups ($size_backup_dir):"
-        du -sh "$size_backup_dir" 2>/dev/null
+    # Ausschlussmuster (SOURCE_FILES_DIR_IGNORE + automatische Selbst-Ausschlüsse) sammeln
+    build_self_exclude_patterns "$target_dir"
+    local pat_tmp=""
+    pat_tmp="$(mktemp 2>/dev/null || mktemp -t 'bkpsize_pat')" || return 1
+    chmod 600 "$pat_tmp" 2>/dev/null || true
+    register_temp_file "$pat_tmp"
+
+    local p_item=""
+    for p_item in ${SOURCE_FILES_DIR_IGNORE[@]+"${SOURCE_FILES_DIR_IGNORE[@]}"} ${SELF_EXCLUDE_PATTERNS[@]+"${SELF_EXCLUDE_PATTERNS[@]}"}; do
+        [ -n "$p_item" ] && printf '%s\n' "$p_item" >> "$pat_tmp"
+    done
+    printf '__BKP_PAT_END__\n' >> "$pat_tmp"
+
+    local tsv_tmp=""
+    if [ "$want_json" = "true" ]; then
+        tsv_tmp="$(mktemp 2>/dev/null || mktemp -t 'bkpsize_tsv')" || { rm -f "$pat_tmp"; return 1; }
+        chmod 600 "$tsv_tmp" 2>/dev/null || true
+        register_temp_file "$tsv_tmp"
     fi
-    echo "======================================"
-    echo
+
+    stream_directory_file_sizes "$target_dir" | awk \
+        -v base_dir="$target_dir" \
+        -v pat_file="$pat_tmp" \
+        -v tsv_file="$tsv_tmp" \
+        -v is_wp="$is_wp" \
+        -v wp_prefix="$wp_prefix" \
+        -v disk_bytes="$disk_bytes" \
+        -v c_bold="$CLR_BOLD" \
+        -v c_cyan="$CLR_CYAN" \
+        -v c_yellow="$CLR_YELLOW" \
+        -v c_gray="$CLR_GRAY" \
+        -v c_reset="$CLR_RESET" '
+    function glob_to_ere(pat,    out, i, n, ch) {
+        out = "^"
+        n = length(pat)
+        for (i = 1; i <= n; i++) {
+            ch = substr(pat, i, 1)
+            if (ch == "*") {
+                out = out ".*"
+            } else if (ch == "?") {
+                out = out "."
+            } else if (index("\\.+()|[]{}^$", ch) > 0) {
+                out = out "\\" ch
+            } else {
+                out = out ch
+            }
+        }
+        return out "$"
+    }
+    function fmt_bytes(b) {
+        if (b >= 1073741824) return sprintf("%.2f GB", b / 1073741824)
+        if (b >= 1048576)    return sprintf("%.2f MB", b / 1048576)
+        if (b >= 1024)       return sprintf("%.2f KB", b / 1024)
+        return sprintf("%.0f B", b)
+    }
+    function pct_str(part, whole) {
+        if (whole <= 0) return "  0.0 %"
+        return sprintf("%5.1f %%", (part * 100.0) / whole)
+    }
+    function is_archive_ext(e) {
+        return (e == "zip" || e == "tar" || e == "gz" || e == "tgz" || e == "bz2" || e == "xz" || e == "7z" || e == "rar" || e == "wpress" || e == "jpa" || e == "bak" || e == "sql" || e == "dump")
+    }
+    function is_video_audio_ext(e) {
+        return (e == "mp4" || e == "mov" || e == "m4v" || e == "avi" || e == "mkv" || e == "webm" || e == "wmv" || e == "flv" || e == "ogv" || e == "3gp" || e == "mp3" || e == "wav" || e == "flac" || e == "ogg" || e == "aac" || e == "m4a" || e == "wma")
+    }
+    function is_image_ext(e) {
+        return (e == "jpg" || e == "jpeg" || e == "png" || e == "webp" || e == "avif" || e == "gif" || e == "svg" || e == "tif" || e == "tiff" || e == "bmp" || e == "ico" || e == "psd" || e == "heic" || e == "heif" || e == "raw")
+    }
+    function is_doc_ext(e) {
+        return (e == "pdf" || e == "doc" || e == "docx" || e == "xls" || e == "xlsx" || e == "ppt" || e == "pptx" || e == "odt" || e == "ods" || e == "odp" || e == "csv" || e == "rtf" || e == "txt" || e == "md")
+    }
+    function is_code_ext(e) {
+        return (e == "php" || e == "phtml" || e == "js" || e == "mjs" || e == "jsx" || e == "ts" || e == "tsx" || e == "css" || e == "scss" || e == "less" || e == "map" || e == "html" || e == "htm" || e == "json" || e == "xml" || e == "yaml" || e == "yml" || e == "woff" || e == "woff2" || e == "ttf" || e == "otf" || e == "eot" || e == "po" || e == "mo" || e == "pot" || e == "sh")
+    }
+    function insert_top(sz_arr, name_arr, extra_arr, flag_arr, cur_n, max_n, sz, name, extra, flg,    i) {
+        if (cur_n < max_n || sz > sz_arr[cur_n]) {
+            if (cur_n < max_n) cur_n++
+            i = cur_n
+            while (i > 1 && sz > sz_arr[i - 1]) {
+                sz_arr[i] = sz_arr[i - 1]
+                name_arr[i] = name_arr[i - 1]
+                extra_arr[i] = extra_arr[i - 1]
+                flag_arr[i] = flag_arr[i - 1]
+                i--
+            }
+            sz_arr[i] = sz
+            name_arr[i] = name
+            extra_arr[i] = extra
+            flag_arr[i] = flg
+        }
+        return cur_n
+    }
+    function ignore_tag_dir(rec_files, rec_ig_files) {
+        if (rec_files > 0 && rec_ig_files == rec_files) return " [ausgeschlossen]"
+        if (rec_ig_files > 0) return " [teilw. ausgeschl.]"
+        return ""
+    }
+    function print_tree(d, indent, depth, min_bytes,    k, i, j, tmp, c, c_list, c_sz, c_lbl, c_cnt, c_tag, c_dir, n_cand, n_show, shown_b, rest_b, rest_c, branch, next_ind) {
+        if (tree_lines >= 45 || depth >= 4) return
+        k = child_count[d] + 0
+        n_cand = 0
+        for (i = 1; i <= k; i++) {
+            c = children[d, i]
+            if (dir_rec_bytes[c] >= min_bytes) {
+                n_cand++
+                c_list[n_cand] = c
+                c_sz[n_cand] = dir_rec_bytes[c]
+                c_lbl[n_cand] = c
+                c_cnt[n_cand] = dir_rec_files[c]
+                c_tag[n_cand] = ignore_tag_dir(dir_rec_files[c], dir_rec_ig_files[c])
+                c_dir[n_cand] = 1
+            }
+        }
+        # Direkte Dateien in einem Ordner mit Unterordnern separat sichtbar machen (z. B. wp-content/debug.log)
+        if (k > 0 && dir_direct_bytes[d] >= min_bytes) {
+            n_cand++
+            c_list[n_cand] = ""
+            c_sz[n_cand] = dir_direct_bytes[d]
+            c_lbl[n_cand] = "<direkte Dateien in " d ">"
+            c_cnt[n_cand] = dir_direct_files[d]
+            c_tag[n_cand] = ignore_tag_dir(dir_direct_files[d], dir_direct_ig_files[d])
+            c_dir[n_cand] = 0
+        }
+        if (n_cand == 0) return
+
+        for (i = 2; i <= n_cand; i++) {
+            for (j = i; j > 1 && c_sz[j] > c_sz[j - 1]; j--) {
+                tmp = c_sz[j];   c_sz[j] = c_sz[j - 1];     c_sz[j - 1] = tmp
+                tmp = c_list[j]; c_list[j] = c_list[j - 1]; c_list[j - 1] = tmp
+                tmp = c_lbl[j];  c_lbl[j] = c_lbl[j - 1];   c_lbl[j - 1] = tmp
+                tmp = c_cnt[j];  c_cnt[j] = c_cnt[j - 1];   c_cnt[j - 1] = tmp
+                tmp = c_tag[j];  c_tag[j] = c_tag[j - 1];   c_tag[j - 1] = tmp
+                tmp = c_dir[j];  c_dir[j] = c_dir[j - 1];   c_dir[j - 1] = tmp
+            }
+        }
+
+        n_show = (n_cand > 8 ? 8 : n_cand)
+        shown_b = 0
+        for (i = 1; i <= n_show; i++) shown_b += c_sz[i]
+        rest_b = dir_rec_bytes[d] - shown_b
+        rest_c = (k + (dir_direct_files[d] > 0 ? 1 : 0)) - n_show
+
+        for (i = 1; i <= n_show; i++) {
+            if (tree_lines >= 45) break
+            if (i == n_show && (rest_b < min_bytes || rest_c <= 0)) {
+                branch = "└── "
+                next_ind = indent "    "
+            } else {
+                branch = "├── "
+                next_ind = indent "│   "
+            }
+            printf "  %s%s%-10s (%s)  %s  [%.0f %s]%s\n", indent, branch, fmt_bytes(c_sz[i]), pct_str(c_sz[i], total_bytes), c_lbl[i], c_cnt[i], (c_cnt[i] == 1 ? "Datei" : "Dateien"), c_tag[i]
+            tree_lines++
+            if (c_dir[i] == 1 && depth + 1 < 4) {
+                print_tree(c_list[i], next_ind, depth + 1, min_bytes)
+            }
+        }
+        if (tree_lines < 45 && rest_b > 0 && rest_b >= min_bytes && rest_c > 0) {
+            printf "  %s└── %-10s (%s)  ... (weitere kleinere Ordner / direkte Dateien)\n", indent, fmt_bytes(rest_b), pct_str(rest_b, total_bytes)
+            tree_lines++
+        }
+    }
+    BEGIN {
+        base_prefix = (base_dir == "/" ? "/" : base_dir "/")
+        wp_prefix_l = tolower(wp_prefix)
+        total_bytes = 0
+        total_files = 0
+        ignored_bytes = 0
+        ignored_files = 0
+        n_ig = 0
+        n_dirs = 0
+        n_top_files = 0
+        unignored_backup_b = 0
+        unignored_cache_b = 0
+        unignored_log_b = 0
+        ignored_backup_b = 0
+        ignored_cache_b = 0
+        ignored_log_b = 0
+    }
+    FILENAME == pat_file {
+        if ($0 != "" && $0 != "__BKP_PAT_END__") {
+            n_ig++
+            ig_ere[n_ig] = glob_to_ere($0)
+        }
+        next
+    }
+    {
+        tab = index($0, "\t")
+        if (tab <= 1) next
+        sz_str = substr($0, 1, tab - 1)
+        if (sz_str !~ /^[0-9]+$/) next
+        sz = sz_str + 0
+        fullpath = substr($0, tab + 1)
+        if (fullpath == "") next
+
+        if (base_dir == "/") {
+            rel = fullpath
+            gsub(/^\/+/, "", rel)
+            clean_full = "/" rel
+        } else {
+            if (index(fullpath, base_prefix) == 1) {
+                rel = substr(fullpath, length(base_prefix) + 1)
+            } else if (fullpath == base_dir) {
+                rel = "."
+            } else {
+                rel = fullpath
+            }
+            gsub(/^\/+/, "", rel)
+            clean_full = base_dir "/" rel
+        }
+        if (rel == "") next
+
+        total_bytes += sz
+        total_files++
+
+        is_ig = 0
+        for (pi = 1; pi <= n_ig; pi++) {
+            if (clean_full ~ ig_ere[pi] || rel ~ ig_ere[pi]) {
+                is_ig = 1
+                break
+            }
+        }
+        if (is_ig) {
+            ignored_bytes += sz
+            ignored_files++
+        }
+
+        n_parts = split(rel, p_arr, "/")
+        fname = p_arr[n_parts]
+        if (n_parts > 1) {
+            dpath = substr(rel, 1, length(rel) - length(fname) - 1)
+            if (dpath == "") dpath = "."
+        } else {
+            dpath = "."
+        }
+        lfname = tolower(fname)
+        lrel = tolower(rel)
+
+        # Dateiendung & Dateityp-Cluster bestimmen
+        ext = ""
+        if (lfname == "error_log" || lfname == "php_error.log" || lfname == "debug.log") {
+            ext = "log"
+        } else if (match(lfname, /\.[^.]+$/)) {
+            ext = substr(lfname, RSTART + 1)
+        }
+
+        if (ext == "log") {
+            ftype = "Logs"
+        } else if (is_archive_ext(ext)) {
+            ftype = "Archive & Backups"
+        } else if (is_video_audio_ext(ext)) {
+            ftype = "Videos & Audio"
+        } else if (is_image_ext(ext)) {
+            ftype = "Bilder & Grafiken"
+        } else if (is_doc_ext(ext)) {
+            ftype = "Dokumente"
+        } else if (is_code_ext(ext)) {
+            ftype = "Code, Fonts & Web"
+        } else {
+            ftype = "Sonstiges"
+            oext = (ext == "" ? "(ohne Endung)" : "." ext)
+            other_ext_b[oext] += sz
+            other_ext_c[oext]++
+        }
+        ft_bytes[ftype] += sz
+        ft_files[ftype]++
+
+        # Bereichs-Cluster (Herkunft) eindeutig zuordnen
+        wrel = lrel
+        orig_wrel = rel
+        in_wp = 0
+        if (is_wp == 1) {
+            if (wp_prefix == "") {
+                in_wp = 1
+            } else if (index(lrel, wp_prefix_l) == 1) {
+                in_wp = 1
+                wrel = substr(lrel, length(wp_prefix_l) + 1)
+                orig_wrel = substr(rel, length(wp_prefix) + 1)
+            }
+        }
+
+        if (is_wp == 1) {
+            in_core_or_ext = (index(wrel, "wp-admin/") == 1 || index(wrel, "wp-includes/") == 1 || index(wrel, "wp-content/plugins/") == 1 || index(wrel, "wp-content/themes/") == 1)
+            if (in_wp == 1 && ( \
+                index(wrel, "wp-content/ai1wm-backups/") == 1 || \
+                index(wrel, "wp-content/updraft/") == 1 || \
+                index(wrel, "wp-content/wpvividbackups/") == 1 || \
+                index(wrel, "wp-content/backups-dup-lite/") == 1 || \
+                index(wrel, "wp-content/backups-dup-pro/") == 1 || \
+                index(wrel, "wp-content/backwpup") == 1 || \
+                index(wrel, "wp-content/backups/") == 1 || \
+                index(wrel, "wp-content/backupwordpress-") == 1 || \
+                index(wrel, "wp-content/backuply/") == 1 || \
+                index(wrel, "wp-content/boldgrid_backup/") == 1 || \
+                index(wrel, "wp-content/uploads/backwpup") == 1 || \
+                index(wrel, "wp-content/uploads/wp-staging/backups/") == 1 || \
+                index(wrel, "wp-content/uploads/wp-clone/") == 1 || \
+                index(wrel, "wp-content/uploads/backupbuddy_backups/") == 1 || \
+                index(wrel, "wp-content/uploads/pb_backupbuddy/") == 1 || \
+                index(wrel, "wp-content/uploads/snapshots/") == 1 || \
+                index(wrel, "wp-content/uploads/wp-time-capsule/") == 1 || \
+                index(wrel, "wp-content/uploads/backup-guard/") == 1 || \
+                index(wrel, "wp-content/plugins/all-in-one-wp-migration/storage/") == 1 || \
+                (!in_core_or_ext && (ext == "wpress" || ext == "jpa" || ext == "sql" || ext == "bak" || ext == "dump" || (is_archive_ext(ext) && (index(wrel, "wp-content/uploads/") != 1 || index(wrel, "backup") > 0 || index(wrel, "staging") > 0 || sz >= 10485760)))) \
+            )) {
+                cl = "Backups & Archive im Webroot"
+            } else if (in_wp == 0 && (is_archive_ext(ext) || lrel ~ /(^|\/)[^\/]*backup[^\/]*\//)) {
+                cl = "Backups & Archive im Webroot"
+            } else if (in_wp == 1 && ( \
+                index(wrel, "wp-content/cache/") == 1 || \
+                index(wrel, "wp-content/litespeed/") == 1 || \
+                index(wrel, "wp-content/et-cache/") == 1 || \
+                index(wrel, "wp-content/w3tc") == 1 || \
+                index(wrel, "wp-content/wflogs/") == 1 || \
+                index(wrel, "wp-content/upgrade/") == 1 || \
+                index(wrel, "wp-content/uploads/cache/") == 1 || \
+                index(wrel, "wp-content/uploads/borlabs-cache/") == 1 || \
+                index(wrel, "wp-content/uploads/bb-plugin/cache/") == 1 || \
+                index(wrel, "wp-content/uploads/elementor/css/") == 1 || \
+                index(wrel, "wp-content/uploads/elementor/tmp/") == 1 || \
+                wrel ~ /(^|\/)(cache|tmp|temp|\.git|\.svn|node_modules)(\/|$)/ \
+            )) {
+                cl = "Caches & Temporäres"
+            } else if (lrel ~ /(^|\/)(cache|tmp|temp|\.git|\.svn|node_modules)(\/|$)/) {
+                cl = "Caches & Temporäres"
+            } else if (ext == "log" || lfname == "error_log" || lfname == "php_error.log" || wrel ~ /^wp-content\/(uploads\/)?wc-logs\//) {
+                cl = "Logs & Fehlerprotokolle"
+            } else if (in_wp == 1 && index(wrel, "wp-content/uploads/") == 1) {
+                cl = "Medien & Uploads"
+                if (ftype == "Bilder & Grafiken" || ftype == "Videos & Audio" || ftype == "Dokumente") {
+                    up_sub[ftype] += sz
+                    up_sub_c[ftype]++
+                } else {
+                    up_sub["Sonstige Uploads"] += sz
+                    up_sub_c["Sonstige Uploads"]++
+                }
+            } else if (in_wp == 1 && index(wrel, "wp-content/plugins/") == 1) {
+                cl = "Plugins"
+                rest_p = substr(orig_wrel, 20)
+                sl_pos = index(rest_p, "/")
+                pslug = (sl_pos > 1 ? substr(rest_p, 1, sl_pos - 1) : "(einzelne Dateien)")
+                plugin_b[pslug] += sz
+            } else if (in_wp == 1 && index(wrel, "wp-content/themes/") == 1) {
+                cl = "Themes"
+                rest_t = substr(orig_wrel, 19)
+                sl_pos = index(rest_t, "/")
+                tslug = (sl_pos > 1 ? substr(rest_t, 1, sl_pos - 1) : "(einzelne Dateien)")
+                theme_b[tslug] += sz
+            } else if (in_wp == 1 && ( \
+                index(wrel, "wp-admin/") == 1 || \
+                index(wrel, "wp-includes/") == 1 || \
+                index(wrel, "wp-content/languages/") == 1 || \
+                (index(orig_wrel, "/") == 0 && (lfname ~ /^wp-.*\.php$/ || lfname == "index.php" || lfname == "xmlrpc.php" || lfname == "license.txt" || lfname == "readme.html")) \
+            )) {
+                cl = "WordPress-Core"
+            } else {
+                cl = "Sonstiges / Eigene Ordner"
+            }
+        } else {
+            if (is_archive_ext(ext) || lrel ~ /(^|\/)[^\/]*backup[^\/]*\//) {
+                cl = "Backups & Archive"
+            } else if (lrel ~ /(^|\/)(cache|tmp|temp|\.git|\.svn|node_modules|vendor)(\/|$)/) {
+                cl = "Caches, VCS & Abhängigkeiten"
+            } else if (ext == "log" || lfname == "error_log" || lfname == "php_error.log") {
+                cl = "Logs & Fehlerprotokolle"
+            } else if (ftype == "Bilder & Grafiken" || ftype == "Videos & Audio") {
+                cl = "Medien (Bilder, Videos, Audio)"
+            } else if (ftype == "Dokumente") {
+                cl = "Dokumente"
+            } else if (ftype == "Code, Fonts & Web") {
+                cl = "Code, Fonts & Web"
+            } else {
+                cl = "Sonstiges"
+            }
+        }
+        cl_bytes[cl] += sz
+        cl_files[cl]++
+
+        if (cl == "Backups & Archive im Webroot" || cl == "Backups & Archive") {
+            if (is_ig) ignored_backup_b += sz; else unignored_backup_b += sz
+        } else if (cl == "Caches & Temporäres" || cl == "Caches, VCS & Abhängigkeiten") {
+            if (is_ig) ignored_cache_b += sz; else unignored_cache_b += sz
+        } else if (cl == "Logs & Fehlerprotokolle") {
+            if (is_ig) ignored_log_b += sz; else unignored_log_b += sz
+        }
+
+        # Ordner-Statistiken (direkt und rekursiv) aufbauen
+        dir_direct_bytes[dpath] += sz
+        dir_direct_files[dpath]++
+        if (is_ig) dir_direct_ig_files[dpath]++
+
+        cur = dpath
+        while (1) {
+            if (!(cur in dir_seen)) {
+                dir_seen[cur] = 1
+                n_dirs++
+                dir_list[n_dirs] = cur
+            }
+            dir_rec_bytes[cur] += sz
+            dir_rec_files[cur]++
+            if (is_ig) dir_rec_ig_files[cur]++
+            if (cur == ".") break
+            if (match(cur, /\/[^\/]*$/)) {
+                parent = substr(cur, 1, RSTART - 1)
+                if (parent == "") parent = "."
+            } else {
+                parent = "."
+            }
+            if (!((parent SUBSEP cur) in child_seen)) {
+                child_seen[parent, cur] = 1
+                child_count[parent]++
+                children[parent, child_count[parent]] = cur
+            }
+            cur = parent
+        }
+
+        # Top-15 größte Einzeldateien mitführen
+        n_top_files = insert_top(top_f_sz, top_f_path, top_f_extra, top_f_ig, n_top_files, 15, sz, rel, "", is_ig)
+    }
+    END {
+        eff_bytes = total_bytes - ignored_bytes
+        eff_files = total_files - ignored_files
+
+        printf "  %sGesamtgröße (Dateien):%s   %s (%.0f Dateien in %.0f Ordnern)\n", c_bold, c_reset, fmt_bytes(total_bytes), total_files, n_dirs
+        if (disk_bytes > 0) {
+            printf "  Belegung (du -sk):       %s\n", fmt_bytes(disk_bytes)
+        }
+        if (n_ig > 0 || ignored_files > 0) {
+            printf "  Durch Ausschlüsse ign.:  %s (%s, %.0f Dateien)\n", fmt_bytes(ignored_bytes), pct_str(ignored_bytes, total_bytes), ignored_files
+            printf "  %sEffektiv zu sichern:%s     %s (%s, %.0f Dateien)\n", c_bold, c_reset, fmt_bytes(eff_bytes), pct_str(eff_bytes, total_bytes), eff_files
+        }
+
+        if (total_files == 0) {
+            print "  (Ordner ist leer oder enthält keine lesbaren regulären Dateien.)"
+            if (tsv_file != "") {
+                printf "SUMMARY\t0\t0\t0\t%.0f\t0\t0\t0\n", disk_bytes > tsv_file
+                close(tsv_file)
+            }
+            exit 0
+        }
+
+        # 1. Bereichs-Cluster sortiert ausgeben
+        n_cl = 0
+        for (cl_k in cl_bytes) {
+            n_cl++
+            cl_s_sz[n_cl] = cl_bytes[cl_k]
+            cl_s_nm[n_cl] = cl_k
+            cl_s_cnt[n_cl] = cl_files[cl_k]
+        }
+        for (i = 2; i <= n_cl; i++) {
+            for (j = i; j > 1 && cl_s_sz[j] > cl_s_sz[j - 1]; j--) {
+                t = cl_s_sz[j];  cl_s_sz[j] = cl_s_sz[j - 1];   cl_s_sz[j - 1] = t
+                t = cl_s_nm[j];  cl_s_nm[j] = cl_s_nm[j - 1];   cl_s_nm[j - 1] = t
+                t = cl_s_cnt[j]; cl_s_cnt[j] = cl_s_cnt[j - 1]; cl_s_cnt[j - 1] = t
+            }
+        }
+
+        print ""
+        printf "  %s--- Cluster nach Bereich (Herkunft, Summe = 100 %%) ---%s\n", c_cyan, c_reset
+        for (i = 1; i <= n_cl; i++) {
+            avg_b = (cl_s_cnt[i] > 0 ? cl_s_sz[i] / cl_s_cnt[i] : 0)
+            printf "  %-30s %10s (%s) | %8.0f Dateien | Ø %s\n", cl_s_nm[i], fmt_bytes(cl_s_sz[i]), pct_str(cl_s_sz[i], total_bytes), cl_s_cnt[i], fmt_bytes(avg_b)
+            if (cl_s_nm[i] == "Medien & Uploads") {
+                # Unteraufschlüsselung für Uploads
+                n_us = 0
+                for (uk in up_sub) {
+                    n_us++
+                    us_sz[n_us] = up_sub[uk]
+                    us_nm[n_us] = uk
+                    us_cn[n_us] = up_sub_c[uk]
+                }
+                for (ui = 2; ui <= n_us; ui++) {
+                    for (uj = ui; uj > 1 && us_sz[uj] > us_sz[uj - 1]; uj--) {
+                        t = us_sz[uj]; us_sz[uj] = us_sz[uj - 1]; us_sz[uj - 1] = t
+                        t = us_nm[uj]; us_nm[uj] = us_nm[uj - 1]; us_nm[uj - 1] = t
+                        t = us_cn[uj]; us_cn[uj] = us_cn[uj - 1]; us_cn[uj - 1] = t
+                    }
+                }
+                for (ui = 1; ui <= n_us; ui++) {
+                    printf "    davon %-22s %10s (%s) | %8.0f Dateien\n", us_nm[ui], fmt_bytes(us_sz[ui]), pct_str(us_sz[ui], total_bytes), us_cn[ui]
+                }
+            } else if (cl_s_nm[i] == "Plugins") {
+                n_pl = 0
+                for (pk in plugin_b) {
+                    n_pl = insert_top(tp_sz, tp_nm, tp_ex, tp_fg, n_pl, 5, plugin_b[pk], pk, "", 0)
+                }
+                if (n_pl > 0) {
+                    pl_line = ""
+                    for (pi = 1; pi <= n_pl; pi++) {
+                        pl_line = pl_line (pi > 1 ? ", " : "") tp_nm[pi] " (" fmt_bytes(tp_sz[pi]) ")"
+                    }
+                    printf "    Top-Plugins: %s\n", pl_line
+                }
+            } else if (cl_s_nm[i] == "Themes") {
+                n_th = 0
+                for (tk in theme_b) {
+                    n_th = insert_top(tt_sz, tt_nm, tt_ex, tt_fg, n_th, 3, theme_b[tk], tk, "", 0)
+                }
+                if (n_th > 0) {
+                    th_line = ""
+                    for (ti = 1; ti <= n_th; ti++) {
+                        th_line = th_line (ti > 1 ? ", " : "") tt_nm[ti] " (" fmt_bytes(tt_sz[ti]) ")"
+                    }
+                    printf "    Top-Themes:  %s\n", th_line
+                }
+            }
+        }
+
+        # 2. Dateityp-Cluster sortiert ausgeben
+        n_ft = 0
+        for (fk in ft_bytes) {
+            n_ft++
+            ft_s_sz[n_ft] = ft_bytes[fk]
+            ft_s_nm[n_ft] = fk
+            ft_s_cn[n_ft] = ft_files[fk]
+        }
+        for (i = 2; i <= n_ft; i++) {
+            for (j = i; j > 1 && ft_s_sz[j] > ft_s_sz[j - 1]; j--) {
+                t = ft_s_sz[j]; ft_s_sz[j] = ft_s_sz[j - 1]; ft_s_sz[j - 1] = t
+                t = ft_s_nm[j]; ft_s_nm[j] = ft_s_nm[j - 1]; ft_s_nm[j - 1] = t
+                t = ft_s_cn[j]; ft_s_cn[j] = ft_s_cn[j - 1]; ft_s_cn[j - 1] = t
+            }
+        }
+
+        # Top-3 sonstige Endungen bestimmen
+        n_oe = 0
+        for (ok in other_ext_b) {
+            n_oe = insert_top(toe_sz, toe_nm, toe_ex, toe_fg, n_oe, 3, other_ext_b[ok], ok, "", 0)
+        }
+        oe_note = ""
+        if (n_oe > 0) {
+            oe_note = " (u.a. "
+            for (oi = 1; oi <= n_oe; oi++) {
+                oe_note = oe_note (oi > 1 ? ", " : "") toe_nm[oi]
+            }
+            oe_note = oe_note ")"
+        }
+
+        print ""
+        printf "  %s--- Cluster nach Dateityp (Summe = 100 %%) ---%s\n", c_cyan, c_reset
+        for (i = 1; i <= n_ft; i++) {
+            avg_b = (ft_s_cn[i] > 0 ? ft_s_sz[i] / ft_s_cn[i] : 0)
+            note = (ft_s_nm[i] == "Sonstiges" ? oe_note : "")
+            printf "  %-30s %10s (%s) | %8.0f Dateien | Ø %s%s\n", ft_s_nm[i], fmt_bytes(ft_s_sz[i]), pct_str(ft_s_sz[i], total_bytes), ft_s_cn[i], fmt_bytes(avg_b), note
+        }
+
+        # 3. Geclusterter Verzeichnisbaum (ab 1 % der Gesamtgröße, bis Tiefe 4)
+        print ""
+        printf "  %s--- Größte Ordner (geclustert, Verzeichnisbaum ab 1 %% Anteil) ---%s\n", c_cyan, c_reset
+        printf "  %-10s (%s)  .  [%.0f %s]%s\n", fmt_bytes(total_bytes), pct_str(total_bytes, total_bytes), total_files, (total_files == 1 ? "Datei" : "Dateien"), ignore_tag_dir(total_files, ignored_files)
+        tree_lines = 1
+        min_tree_bytes = total_bytes * 0.01
+        print_tree(".", "", 0, min_tree_bytes)
+
+        # 4. Top-15 Ordner nach direktem Inhalt (ohne Doppelzählung)
+        n_td = 0
+        for (i = 1; i <= n_dirs; i++) {
+            d = dir_list[i]
+            db = dir_direct_bytes[d] + 0
+            if (db > 0) {
+                n_td = insert_top(td_sz, td_nm, td_cnt, td_tag, n_td, 15, db, d, dir_direct_files[d] + 0, ignore_tag_dir(dir_direct_files[d] + 0, dir_direct_ig_files[d] + 0))
+            }
+        }
+        if (n_td > 0) {
+            print ""
+            printf "  %s--- Top %d Ordner nach direktem Inhalt (ohne Doppelzählung) ---%s\n", c_cyan, n_td, c_reset
+            for (i = 1; i <= n_td; i++) {
+                printf "  %2d. %10s (%s)  [%7.0f Dateien]%-21s %s\n", i, fmt_bytes(td_sz[i]), pct_str(td_sz[i], total_bytes), td_cnt[i], td_tag[i], td_nm[i]
+            }
+        }
+
+        # 5. Top-15 größte Einzeldateien
+        if (n_top_files > 0) {
+            print ""
+            printf "  %s--- Top %d größte Einzeldateien ---%s\n", c_cyan, n_top_files, c_reset
+            for (i = 1; i <= n_top_files; i++) {
+                ig_lbl = (top_f_ig[i] == 1 ? "[ausgeschlossen]" : "")
+                printf "  %2d. %10s (%s)  %-17s %s\n", i, fmt_bytes(top_f_sz[i]), pct_str(top_f_sz[i], total_bytes), ig_lbl, top_f_path[i]
+            }
+        }
+
+        # 6. Konkrete Hinweise zu nicht ausgeschlossenen Speicherfressern
+        if (unignored_backup_b >= 10485760 || unignored_cache_b >= 20971520 || unignored_log_b >= 5242880) {
+            print ""
+            printf "  %sHinweis (Sparpotenzial für Datei-Backups):%s\n", c_yellow, c_reset
+            if (unignored_backup_b >= 10485760) {
+                printf "    - %s in Backup-/Archiv-Dateien im Webroot werden aktuell MITGESICHERT.\n", fmt_bytes(unignored_backup_b)
+            }
+            if (unignored_cache_b >= 20971520) {
+                printf "    - %s in Cache-/Temporär-Ordnern werden aktuell MITGESICHERT.\n", fmt_bytes(unignored_cache_b)
+            }
+            if (unignored_log_b >= 5242880) {
+                printf "    - %s in Log-Dateien werden aktuell MITGESICHERT.\n", fmt_bytes(unignored_log_b)
+            }
+            print "    -> Prüfen Sie SOURCE_FILES_DIR_IGNORE in der Projektdatei (.env.<projekt>)."
+        }
+
+        if (tsv_file != "") {
+            printf "SUMMARY\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\n", total_bytes, total_files, n_dirs, disk_bytes, ignored_bytes, ignored_files, eff_bytes > tsv_file
+            for (i = 1; i <= n_cl; i++) {
+                printf "CLUSTER\t%s\t%.0f\t%.0f\n", cl_s_nm[i], cl_s_sz[i], cl_s_cnt[i] > tsv_file
+            }
+            for (i = 1; i <= n_ft; i++) {
+                printf "FILETYPE\t%s\t%.0f\t%.0f\n", ft_s_nm[i], ft_s_sz[i], ft_s_cn[i] > tsv_file
+            }
+            for (i = 1; i <= n_td; i++) {
+                printf "TOP_DIR\t%s\t%.0f\t%.0f\t%s\n", td_nm[i], td_sz[i], td_cnt[i], td_tag[i] > tsv_file
+            }
+            for (i = 1; i <= n_top_files; i++) {
+                printf "TOP_FILE\t%s\t%.0f\t%d\n", top_f_path[i], top_f_sz[i], top_f_ig[i] > tsv_file
+            }
+            close(tsv_file)
+        }
+    }
+    ' "$pat_tmp" -
+
+    if [ "$want_json" = "true" ] && [ -f "$tsv_tmp" ]; then
+        local j_tot_b=0 j_tot_f=0 j_tot_d=0 j_disk_b=0 j_ig_b=0 j_ig_f=0 j_eff_b=0
+        local j_clusters="" j_ftypes="" j_top_dirs="" j_top_files=""
+        local rec_type="" f1="" f2="" f3="" f4="" f5="" f6="" f7=""
+        while IFS=$'\t' read -r rec_type f1 f2 f3 f4 f5 f6 f7; do
+            case "$rec_type" in
+                SUMMARY)
+                    j_tot_b="${f1:-0}"; j_tot_f="${f2:-0}"; j_tot_d="${f3:-0}"
+                    j_disk_b="${f4:-0}"; j_ig_b="${f5:-0}"; j_ig_f="${f6:-0}"; j_eff_b="${f7:-0}"
+                    ;;
+                CLUSTER)
+                    [ -n "$j_clusters" ] && j_clusters+=", "
+                    j_clusters+="{\"name\": \"$(json_escape "$f1")\", \"bytes\": ${f2:-0}, \"files\": ${f3:-0}}"
+                    ;;
+                FILETYPE)
+                    [ -n "$j_ftypes" ] && j_ftypes+=", "
+                    j_ftypes+="{\"name\": \"$(json_escape "$f1")\", \"bytes\": ${f2:-0}, \"files\": ${f3:-0}}"
+                    ;;
+                TOP_DIR)
+                    [ -n "$j_top_dirs" ] && j_top_dirs+=", "
+                    local dir_ig="false"
+                    [ "$f4" = " [ausgeschlossen]" ] && dir_ig="true"
+                    j_top_dirs+="{\"path\": \"$(json_escape "$f1")\", \"direct_bytes\": ${f2:-0}, \"direct_files\": ${f3:-0}, \"ignored\": $dir_ig}"
+                    ;;
+                TOP_FILE)
+                    [ -n "$j_top_files" ] && j_top_files+=", "
+                    local file_ig="false"
+                    [ "${f3:-0}" = "1" ] && file_ig="true"
+                    j_top_files+="{\"path\": \"$(json_escape "$f1")\", \"bytes\": ${f2:-0}, \"ignored\": $file_ig}"
+                    ;;
+            esac
+        done < "$tsv_tmp"
+
+        SIZE_STORAGE_JSON="{\"source_dir\": \"$(json_escape "$target_dir")\", \"total_bytes\": $j_tot_b, \"total_files\": $j_tot_f, \"total_dirs\": $j_tot_d, \"disk_usage_bytes\": $j_disk_b, \"ignored_bytes\": $j_ig_b, \"ignored_files\": $j_ig_f, \"effective_bytes\": $j_eff_b, \"clusters\": [$j_clusters], \"file_types\": [$j_ftypes], \"top_direct_dirs\": [$j_top_dirs], \"top_files\": [$j_top_files]}"
+    fi
+
+    rm -f "$pat_tmp" 2>/dev/null || true
+    [ -n "$tsv_tmp" ] && rm -f "$tsv_tmp" 2>/dev/null || true
+    return 0
+}
+
+# Zeigt die Größe des Website-Ordners (inkl. Clustering) sowie der bisherigen Backups eines Projekts an
+# Optionaler Parameter $1: Pfad zu einer .env-Datei (ohne Parameter: interaktive Auswahl)
+function show_project_data_size() {
+    local explicit_env_file="${1:-}"
+    local target_env_files=()
+
+    if [ -n "$explicit_env_file" ]; then
+        target_env_files=("$explicit_env_file")
+    else
+        if [ "${#env_files[@]}" -eq 0 ]; then
+            echo "Keine Projekt-Konfiguration (.env.<projektname>) gefunden." >&2
+            return 1
+        elif [ "${#env_files[@]}" -eq 1 ]; then
+            target_env_files=("${env_files[0]}")
+        else
+            echo "======================================"
+            echo "Für welches Projekt soll die Datengröße angezeigt werden?"
+            local size_index=1
+            local existing_env_file
+            for existing_env_file in "${env_files[@]}"; do
+                echo "  $size_index) $(project_name_from_env_file "$existing_env_file")"
+                size_index=$((size_index + 1))
+            done
+            echo "  a) alle Projekte"
+            echo "======================================"
+            read -rp "Projekt auswählen (Nummer oder 'a' für alle): " size_choice
+            if [ "$size_choice" == "a" ]; then
+                target_env_files=("${env_files[@]}")
+            elif is_valid_project_selection "$size_choice" "${#env_files[@]}"; then
+                target_env_files=("${env_files[$((10#$size_choice - 1))]}")
+            else
+                echo "Ungültige Auswahl." >&2
+                return 1
+            fi
+        fi
+    fi
+
+    local size_env_file
+    for size_env_file in "${target_env_files[@]}"; do
+        if [ -z "$size_env_file" ] || [ ! -f "$size_env_file" ]; then
+            echo "Projektdatei nicht gefunden." >&2
+            continue
+        fi
+
+        local size_project_name
+        size_project_name="$(project_name_from_env_file "$size_env_file")"
+
+        reset_project_config_variables
+        # shellcheck source=/dev/null
+        source "$size_env_file"
+
+        echo
+        echo "========================================================================"
+        echo "Datengröße & Speicher-Cluster für Projekt '$size_project_name'"
+        echo "========================================================================"
+
+        local storage_json="null"
+        if [ -n "$SOURCE_FILES_DIR" ] && [ -d "$SOURCE_FILES_DIR" ]; then
+            echo "Website-Ordner ($SOURCE_FILES_DIR):"
+            analyze_directory_storage "$SOURCE_FILES_DIR" "$cli_json"
+            [ -n "$SIZE_STORAGE_JSON" ] && storage_json="$SIZE_STORAGE_JSON"
+        else
+            echo "Website-Ordner ist nicht konfiguriert oder existiert nicht (${SOURCE_FILES_DIR:-keiner})."
+        fi
+
+        local size_basis="${PROJEKT_BASIS_DATEINAME:-$size_project_name}"
+        local size_backup_dir="$basename/$size_basis/"
+        local bkp_bytes=0
+        local bkp_count=0
+        local bkp_db_bytes=0
+        local bkp_db_count=0
+        local bkp_files_bytes=0
+        local bkp_files_count=0
+        local bkp_defect_count=0
+
+        echo
+        if [ -d "$size_backup_dir" ]; then
+            local bf="" bfname="" bsz=0
+            for bf in "$size_backup_dir"*; do
+                [ -f "$bf" ] || continue
+                bfname="$(basename "$bf")"
+                [ "$bfname" = ".htaccess" ] && continue
+                bsz="$(get_file_size_bytes "$bf")"
+                if [[ "$bfname" == *.defekt ]]; then
+                    bkp_defect_count=$((bkp_defect_count + 1))
+                elif parse_backup_filename "$bfname" "$size_basis"; then
+                    bkp_count=$((bkp_count + 1))
+                    bkp_bytes=$((bkp_bytes + bsz))
+                    if [ "$PARSED_BACKUP_TYPE" = "db" ]; then
+                        bkp_db_count=$((bkp_db_count + 1))
+                        bkp_db_bytes=$((bkp_db_bytes + bsz))
+                    elif [ "$PARSED_BACKUP_TYPE" = "files" ]; then
+                        bkp_files_count=$((bkp_files_count + 1))
+                        bkp_files_bytes=$((bkp_files_bytes + bsz))
+                    fi
+                else
+                    bkp_count=$((bkp_count + 1))
+                    bkp_bytes=$((bkp_bytes + bsz))
+                fi
+            done
+            local bkp_du_h=""
+            bkp_du_h="$(du -sh "$size_backup_dir" 2>/dev/null | awk '{print $1}')"
+            echo "Bisherige Backups ($size_backup_dir):"
+            echo "  Gesamt: $(format_bytes_human "$bkp_bytes") ($bkp_count Dateien${bkp_du_h:+, Belegung: $bkp_du_h})"
+            if [ "$bkp_db_count" -gt 0 ] || [ "$bkp_files_count" -gt 0 ]; then
+                echo "    - Datenbank-Backups: $(format_bytes_human "$bkp_db_bytes") ($bkp_db_count Dateien)"
+                echo "    - Datei-Archive:     $(format_bytes_human "$bkp_files_bytes") ($bkp_files_count Dateien)"
+            fi
+            [ "$bkp_defect_count" -gt 0 ] && echo "    - Defekt markiert:   $bkp_defect_count Datei(en) (.defekt)"
+        else
+            echo "Bisherige Backups ($size_backup_dir): keine lokalen Backups vorhanden."
+        fi
+        echo "========================================================================"
+        echo
+
+        if [ "$cli_json" = "true" ] && [ "${SIZE_COLLECT_JSON:-false}" = "true" ]; then
+            SIZE_JSON_RESULTS+=("{\"project\": \"$(json_escape "$size_project_name")\", \"source\": $storage_json, \"backups\": {\"dir\": \"$(json_escape "$size_backup_dir")\", \"total_bytes\": $bkp_bytes, \"files\": $bkp_count, \"db_bytes\": $bkp_db_bytes, \"db_files\": $bkp_db_count, \"archive_bytes\": $bkp_files_bytes, \"archive_files\": $bkp_files_count, \"defect_files\": $bkp_defect_count}}")
+        fi
+    done
 }
 
 # Führt umfassende Pre-Backup & Sicherheitsprüfungen für ein Projekt durch
@@ -6529,6 +7335,61 @@ if [ "$retention_dry_run" == "true" ]; then
         for env_f in "${env_files[@]}"; do
             show_retention_dry_run "$env_f"
         done
+    fi
+    exit 0
+fi
+
+# Direkter Aufruf via --size CLI-Parameter
+if [ "$cli_size_mode" == "true" ]; then
+    refresh_env_files
+    if [ "${#env_files[@]}" -eq 0 ]; then
+        echo "Keine Projekt-Konfiguration (.env.<projektname>) gefunden." >&2
+        exit 1
+    fi
+    SIZE_COLLECT_JSON="true"
+    SIZE_JSON_RESULTS=()
+    if [ "$cli_project" == "alle" ]; then
+        for size_env_f in "${env_files[@]}"; do
+            show_project_data_size "$size_env_f"
+        done
+    elif [ -n "$cli_project" ]; then
+        match_env_file="$basename/.env.$cli_project"
+        if [ "$cli_project" == "default" ] && [ ! -f "$match_env_file" ] && [ -f "$basename/.env" ]; then
+            match_env_file="$basename/.env"
+        fi
+        if [ -f "$match_env_file" ]; then
+            show_project_data_size "$match_env_file"
+        else
+            echo "Kein Projekt '$cli_project' gefunden." >&2
+            exit 1
+        fi
+    elif [ "${#env_files[@]}" -eq 1 ]; then
+        show_project_data_size "${env_files[0]}"
+    elif [ ! -t 0 ] || [ "$cli_json" == "true" ]; then
+        for size_env_f in "${env_files[@]}"; do
+            show_project_data_size "$size_env_f"
+        done
+    else
+        show_project_data_size
+    fi
+
+    if [ "$cli_json" == "true" ]; then
+        if [ "${#SIZE_JSON_RESULTS[@]}" -eq 1 ] && [ "$cli_project" != "alle" ]; then
+            echo "${SIZE_JSON_RESULTS[0]}" >&3
+        else
+            out_json=$'[\n'
+            out_first=1
+            for res_item in "${SIZE_JSON_RESULTS[@]}"; do
+                if [ "$out_first" -eq 1 ]; then
+                    out_first=0
+                else
+                    out_json+=$',\n'
+                fi
+                out_json+="  $res_item"
+            done
+            out_json+=$'\n]'
+            printf '%s\n' "$out_json" >&3
+        fi
     fi
     exit 0
 fi

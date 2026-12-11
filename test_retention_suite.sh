@@ -779,6 +779,75 @@ grep -q "^RETENTION_MODE='staffel'$" "$T22_DIR/.env.gut" && grep -q "^DB_1_NAME=
 [ "$(grep -c '^RETENTION_MODE=' "$T22_DIR/.env.gut")" = "1" ] || { echo "FAILED: RETENTION_MODE steht doppelt in der Datei!"; exit 1; }
 echo "OK"
 
+# -------------------------------------------------------------
+# Test 23: Größen- und Cluster-Analyse (--size / --size --json) für WordPress
+# -------------------------------------------------------------
+echo -n "[Test 23] Größen- und Cluster-Analyse für WordPress (--size / --json) ... "
+T23_DIR="$TEST_TMP/t23_project"
+mkdir -p "$T23_DIR/site/wp-content/uploads/2024/03" "$T23_DIR/site/wp-content/ai1wm-backups" "$T23_DIR/site/wp-content/cache" "$T23_DIR/site/wp-content/plugins/my-plugin" "$T23_DIR/site/wp-content/themes/my-theme" "$T23_DIR/site/wp-admin" "$T23_DIR/proj23" "$T23_DIR/log" "$T23_DIR/status"
+cp "$MAIN_SCRIPT" "$T23_DIR/backup_full_db_files_zip.sh"
+printf '<?php // wp-config' > "$T23_DIR/site/wp-config.php"
+dd if=/dev/zero of="$T23_DIR/site/wp-content/ai1wm-backups/site.wpress" bs=1024 count=200 2>/dev/null
+dd if=/dev/zero of="$T23_DIR/site/wp-content/uploads/2024/03/video clip.mp4" bs=1024 count=120 2>/dev/null
+dd if=/dev/zero of="$T23_DIR/site/wp-content/debug.log" bs=1024 count=50 2>/dev/null
+dd if=/dev/zero of="$T23_DIR/site/wp-content/cache/c.html" bs=1024 count=40 2>/dev/null
+dd if=/dev/zero of="$T23_DIR/site/wp-content/plugins/my-plugin/p.php" bs=1024 count=30 2>/dev/null
+dd if=/dev/zero of="$T23_DIR/site/wp-content/themes/my-theme/style.css" bs=1024 count=20 2>/dev/null
+dd if=/dev/zero of="$T23_DIR/site/wp-admin/a.php" bs=1024 count=10 2>/dev/null
+inhalt "$T23_DIR/proj23/proj23_$(ts_days_ago 0)_files.zip"
+cat << EOF > "$T23_DIR/.env.proj23"
+PROJECT_NAME='proj23'
+PROJEKT_BASIS_DATEINAME='proj23'
+SOURCE_FILES_DIR='$T23_DIR/site'
+SOURCE_FILES_DIR_IGNORE=('*/wp-content/cache/*' '*/wp-content/ai1wm-backups/*')
+EOF
+
+size_out="$("$T23_DIR/backup_full_db_files_zip.sh" --size --project=proj23)"
+grep -q "Cluster nach Bereich" <<< "$size_out" || { echo "FAILED: Bereichs-Cluster fehlt"; exit 1; }
+grep -q "Backups & Archive im Webroot" <<< "$size_out" || { echo "FAILED: Backup-Cluster fehlt"; exit 1; }
+grep -q "Cluster nach Dateityp" <<< "$size_out" || { echo "FAILED: Dateityp-Cluster fehlt"; exit 1; }
+grep -q "Top-Plugins: my-plugin" <<< "$size_out" || { echo "FAILED: Top-Plugins fehlt"; exit 1; }
+grep -q "wp-content/uploads/2024/03" <<< "$size_out" || { echo "FAILED: Direkter Upload-Unterordner fehlt"; exit 1; }
+grep -q "<direkte Dateien in wp-content>" <<< "$size_out" || { echo "FAILED: Direkte Dateien im Baum fehlen"; exit 1; }
+grep -q "wp-content/ai1wm-backups/site.wpress" <<< "$size_out" || { echo "FAILED: Größte Datei fehlt"; exit 1; }
+grep -q "wp-content/uploads/2024/03/video clip.mp4" <<< "$size_out" || { echo "FAILED: Datei mit Leerzeichen fehlt"; exit 1; }
+
+size_json="$("$T23_DIR/backup_full_db_files_zip.sh" --size --project=proj23 --json 2>/dev/null)"
+grep -q '"project": "proj23"' <<< "$size_json" || { echo "FAILED: Projektname im JSON fehlt"; exit 1; }
+grep -q '"total_files": 8' <<< "$size_json" || { echo "FAILED: Dateianzahl im JSON stimmt nicht: $size_json"; exit 1; }
+grep -q '"ignored_files": 2' <<< "$size_json" || { echo "FAILED: Ignorierte Dateianzahl im JSON stimmt nicht: $size_json"; exit 1; }
+grep -q '"path": "wp-content/ai1wm-backups/site.wpress"' <<< "$size_json" || { echo "FAILED: Top-Datei im JSON fehlt"; exit 1; }
+echo "OK"
+
+# -------------------------------------------------------------
+# Test 24: Größenanalyse für leeren Ordner und Nicht-WordPress-Projekt
+# -------------------------------------------------------------
+echo -n "[Test 24] Größenanalyse für leeren Ordner und allgemeines Projekt ... "
+T24_DIR="$TEST_TMP/t24_project"
+mkdir -p "$T24_DIR/leer" "$T24_DIR/allg/assets/img" "$T24_DIR/allg/backups" "$T24_DIR/log" "$T24_DIR/status"
+cp "$MAIN_SCRIPT" "$T24_DIR/backup_full_db_files_zip.sh"
+dd if=/dev/zero of="$T24_DIR/allg/backups/dump.sql" bs=1024 count=60 2>/dev/null
+dd if=/dev/zero of="$T24_DIR/allg/assets/img/banner.png" bs=1024 count=30 2>/dev/null
+cat << EOF > "$T24_DIR/.env.leer"
+PROJECT_NAME='leer'
+PROJEKT_BASIS_DATEINAME='leer'
+SOURCE_FILES_DIR='$T24_DIR/leer'
+EOF
+cat << EOF > "$T24_DIR/.env.allg"
+PROJECT_NAME='allg'
+PROJEKT_BASIS_DATEINAME='allg'
+SOURCE_FILES_DIR='$T24_DIR/allg'
+EOF
+
+leer_out="$("$T24_DIR/backup_full_db_files_zip.sh" --size --project=leer)"
+grep -q "0 B (0 Dateien" <<< "$leer_out" || { echo "FAILED: Leerer Ordner nicht sauber gemeldet"; exit 1; }
+
+allg_out="$("$T24_DIR/backup_full_db_files_zip.sh" --size --project=allg)"
+grep -q "Backups & Archive" <<< "$allg_out" || { echo "FAILED: Allgemeiner Backup-Cluster fehlt"; exit 1; }
+grep -q "Medien (Bilder, Videos, Audio)" <<< "$allg_out" || { echo "FAILED: Allgemeiner Medien-Cluster fehlt"; exit 1; }
+grep -q "allg/backups/dump.sql" <<< "$allg_out" || grep -q "backups/dump.sql" <<< "$allg_out" || { echo "FAILED: Größte Datei im allgemeinen Projekt fehlt"; exit 1; }
+echo "OK"
+
 echo "======================================"
 echo "Alle Retention-Tests ERFOLGREICH BESTANDEN!"
 echo "======================================"

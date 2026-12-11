@@ -7,6 +7,28 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [3.1.0] - 2026-12-11
+
+### Hinzugefügt
+- **Geclusterte Größenanalyse (`--size` / Menüpunkt 7 `Projekt-Datengröße anzeigen`):**
+  Statt nur `du -sh` anzuzeigen, analysiert `backup_full_db_files_zip.sh` den Website-Ordner in einem einzigen portablen Durchlauf (`find -printf` / `stat` / `ls -ln` + `awk`) und zeigt:
+  - Gesamtgröße (Dateien und `du -sk`-Belegung), durch `SOURCE_FILES_DIR_IGNORE` ausgeschlossenen Anteil und effektiv zu sichernde Datenmenge.
+  - **Bereichs-Cluster (Herkunft, Summe = 100 %):** Bei WordPress automatische Gruppierung nach *Backups & Archive im Webroot*, *Caches & Temporäres*, *Logs & Fehlerprotokolle*, *Medien & Uploads* (mit Unteraufschlüsselung nach Videos/Audio, Bilder, Dokumente), *Plugins* (inkl. Top 5), *Themes* (inkl. Top 3), *WordPress-Core* und *Sonstiges*; für sonstige Websites allgemeine Bereichs-Cluster.
+  - **Dateityp-Cluster (Summe = 100 %):** Gruppierung nach *Archive & Backups*, *Videos & Audio*, *Bilder & Grafiken*, *Dokumente*, *Logs*, *Code, Fonts & Web* und *Sonstiges* (inkl. Top-Endungen, Dateianzahl und Durchschnittsgröße).
+  - **Größte Ordner (geclustert, ohne Doppelzählung):** Kompakter Verzeichnisbaum ab 1 % Anteil (bis Tiefe 4 inkl. Anzeige direkter Dateien in Mischordnern) sowie die Top 15 Ordner nach *direkt* enthaltenem Datenvolumen.
+  - **Top 15 größte Einzeldateien** inklusive Kennzeichnung bereits ausgeschlossener Dateien sowie konkrete Hinweise auf großes Sparpotenzial bei noch nicht ausgeschlossenen Backup-Archiven, Caches oder Logs im Webroot.
+  - Aufschlüsselung der bisherigen Backups nach Datenbank-Backups, Datei-Archiven und `.defekt`-Dateien.
+- **Neuer CLI-Parameter `--size` (Alias `--disk-usage`)** mit Unterstützung für `--project=<name>|alle` und `--json`.
+
+### Geändert
+- Im interaktiven Menüpunkt `7) Projekt-Datengröße anzeigen` lassen sich bei mehreren Projekten nun auch `alle` Projekte auswählen.
+- Im Setup-Assistenten wird vor dem Abfragen der Ausschlussmuster auf Wunsch direkt die geclusterte Speicheranalyse statt eines einfachen `du -sh` angezeigt.
+
+### Tests
+- `test_retention_suite.sh`: Zwei neue Tests (23 und 24) für `--size` und `--size --json` (WordPress-Cluster, Ausschlüsse, Leerzeichen im Dateinamen, direkter Dateianteil im Baum, leerer Ordner und Nicht-WordPress-Projekt).
+
+---
+
 ## [3.0.0] - 2026-12-07
 
 ### Entfernt

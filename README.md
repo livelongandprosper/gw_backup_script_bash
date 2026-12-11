@@ -205,8 +205,10 @@ BackupScript - Hauptmenü
   im Batch oder einzeln an.
 - **Pre-Check & Sicherheitsstatus prüfen**: führt gezielte Diagnose- und Sicherheitsprüfungen (WordPress Debug-Status, Debug-Logs, Upload-Sicherheit/Webshells, DB-Erreichbarkeit) mit farblicher Hervorhebung durch, ohne ein Backup zu starten.
 - **Datenbank wiederherstellen**: entspricht `--restore` (siehe unten).
-- **Projekt-Datengröße anzeigen**: zeigt die Größe des Website-Ordners sowie der
-  bisherigen Backups eines Projekts an (`du -sh`).
+- **Projekt-Datengröße anzeigen**: analysiert die Größe des Website-Ordners (inkl.
+  Bereichs- und Dateityp-Clustern, Verzeichnisbaum, größten Ordnern ohne Doppelzählung und
+  größten Einzeldateien unter Berücksichtigung von `SOURCE_FILES_DIR_IGNORE`) sowie der bisherigen
+  Backups eines oder aller Projekte (entspricht `--size`).
 - **Projektübersicht anzeigen**: listet alle konfigurierten Projekte mit Anzahl der
   Datenbanken, Website-Ordner, Standard-Umfang und dem letzten Backup auf.
 - **Aufbewahrung prüfen / einstellen (Staffel/GVS)**: zeigt die geplante Aufbewahrungsstaffel und erlaubt das Umstellen bestehender Projekte auf `staffel`.
@@ -285,12 +287,24 @@ Eingespielt wird nur ein vollständiger Dump: Scheitert das Entpacken oder fehlt
 temporären Ordner und wird bei jedem Ende gelöscht, auch nach Strg+C. Bricht der Import selbst mittendrin ab, kann
 die Datenbank teilweise überschrieben sein; dann dasselbe Backup nach Behebung der Ursache erneut einspielen.
 
-### Größe des Datenordners anzeigen ###
-Beim Einrichten eines Projekts (Setup-Assistent) wird nach dem Website-Ordner
-gefragt, der gesichert werden soll. Existiert dieser Ordner bereits, kann
-optional dessen Größe (`du -sh`) angezeigt werden – praktisch, um vorab
-abzuschätzen, wie groß das Datei-Backup ungefähr wird. Bei sehr großen Ordnern
-kann die Ermittlung der Größe etwas dauern.
+### Größe des Datenordners & Speicher-Cluster anzeigen (`--size` / Menüpunkt 7) ###
+Über Hauptmenüpunkt `7` oder direkt per CLI (`--size`) lässt sich für ein einzelnes Projekt oder alle Projekte analysieren, woher große Datenmengen stammen:
+
+```
+./backup_full_db_files_zip.sh --size                    # interaktive Projektauswahl (bzw. alle)
+./backup_full_db_files_zip.sh --size --project=kundeA   # Analyse gezielt für "kundeA"
+./backup_full_db_files_zip.sh --size --project=alle --json  # Ausgabe als strukturiertes JSON
+```
+
+Die Auswertung erfolgt in einem einzigen portablen Durchlauf und zeigt:
+- **Gesamtgröße & Backup-Anteil**: Dateigröße gesamt, Datenträgerbelegung (`du -sk`), durch `SOURCE_FILES_DIR_IGNORE` ausgeschlossener Anteil sowie die effektiv zu sichernde Größe.
+- **Cluster nach Bereich (Herkunft, Summe = 100 %)**: Bei WordPress automatisch gruppiert nach *Backups & Archive im Webroot*, *Caches & Temporäres*, *Logs & Fehlerprotokolle*, *Medien & Uploads* (inkl. Unterteilung in Bilder, Videos/Audio, Dokumente), *Plugins* (inkl. Top 5), *Themes* (inkl. Top 3), *WordPress-Core* und *Sonstiges* (für Nicht-WordPress-Ordner entsprechend allgemeine Bereichs-Cluster).
+- **Cluster nach Dateityp (Summe = 100 %)**: Gruppierung nach *Archive & Backups*, *Videos & Audio*, *Bilder & Grafiken*, *Dokumente*, *Logs*, *Code, Fonts & Web* sowie *Sonstiges* inklusive Dateianzahl und durchschnittlicher Dateigröße.
+- **Größte Ordner (geclustert)**: Kompakter Verzeichnisbaum ab 1 % Anteil (bis Tiefe 4) plus die Top 15 Ordner nach *direkt* enthaltenem Volumen (ohne Eltern-Doppelzählung).
+- **Top 15 größte Einzeldateien** sowie Hinweise auf große, noch nicht durch `SOURCE_FILES_DIR_IGNORE` ausgeschlossene Backup-Archive, Caches oder Logs im Webroot.
+- **Bisherige Backups**: Gesamtgröße sowie Aufteilung in Datenbank-Backups und Datei-Archive.
+
+Auch beim Einrichten eines Projekts (Setup-Assistent) kann diese Analyse optional direkt vor der Eingabe der Ausschlussmuster aufgerufen werden.
 
 ### Pre-Backup & Sicherheitsprüfung (`--check` / Menüpunkt 5) ###
 Vor Backups (besonders vor CMS-/Plugin-Updates) führt das Skript automatische Pre-Checks durch. Diese können auch jederzeit separat aufgerufen werden:
@@ -380,7 +394,7 @@ aktualisiert werden.
 ### Tests ###
 
 ```
-./test_retention_suite.sh     # Aufbewahrung (22 Tests, benötigt weder Datenbank noch Netzwerk)
+./test_retention_suite.sh     # Aufbewahrung & Größenanalyse (24 Tests, benötigt weder Datenbank noch Netzwerk)
 ./test_backup_suite.sh        # Backup, Restore, Selbstprüfung, Sperren, SFTP/rsync, Self-Update, wp-config (54 Tests)
 ```
 

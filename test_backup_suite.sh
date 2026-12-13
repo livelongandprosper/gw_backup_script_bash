@@ -2188,6 +2188,98 @@ t_wp_config_nicht_lesbare_werte() {
     [ -z "$got" ] || fail "Hinweis erscheint, obwohl die Werte lesbar sind: $got"
 }
 
+t_wp_scan_inkl_html() {
+    local root dir
+    root="$TEST_TMP/scan_html_layout"
+    dir="$root/scripts/backup"
+    mkdir -p "$dir" "$root/scripts/site_a" "$root/html/kunde_html"
+    cp "$MAIN_SCRIPT" "$dir/backup_full_db_files_zip.sh"
+    chmod +x "$dir/backup_full_db_files_zip.sh"
+    make_wp_config "$root/scripts/site_a/wp-config.php"
+    make_wp_config "$root/html/kunde_html/wp-config.php"
+
+    # 1. Standard-Suchordner schließt ../../html ein, wenn vorhanden und verschieden von ..
+    local got
+    got="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        basename="$dir"
+        lbl="$(default_wp_scan_dirs_label "$dir")"
+        echo "LABEL=$lbl"
+        scan_wp_configs_in_dirs "$lbl" 3 "$dir" >/dev/null
+        echo "RC=$?"
+        printf '%s\n' "${WP_SCAN_FOUND_CONFIGS[@]}" | sort
+    )"
+    [[ "$got" == *"LABEL=.., ../../html"* ]] || { fail "Standard-Suchordner enthält ../../html nicht: $got"; return 1; }
+    [[ "$got" == *"RC=0"* ]] || { fail "scan_wp_configs_in_dirs fehlgeschlagen: $got"; return 1; }
+    [[ "$got" == *"/scripts/site_a/wp-config.php"* ]] || { fail "Site in .. nicht gefunden: $got"; return 1; }
+    [[ "$got" == *"/html/kunde_html/wp-config.php"* ]] || { fail "Site in ../../html nicht gefunden: $got"; return 1; }
+
+    # 2. Wenn nur in ../../html eine WordPress-Installation liegt (.. ohne Treffer)
+    rm -f "$root/scripts/site_a/wp-config.php"
+    local rc=0 out=""
+    out="$( cd "$dir" && printf '\n\n' | bash ./backup_full_db_files_zip.sh --scan-wp 2>&1 )" || rc=$?
+    [[ "$out" == *"$root/html"* ]] || { fail "--scan-wp hat ../../html nicht durchsucht: $out"; return 1; }
+    [[ "$out" == *"$root/html/kunde_html"* ]] || { fail "--scan-wp hat Installation in ../../html nicht aufgelistet: $out"; return 1; }
+
+    # 3. Deduplizierung, wenn .. und ../../html derselbe Ordner sind (Skript in .../html/backup)
+    local same_root="$TEST_TMP/scan_same_dir"
+    local same_dir="$same_root/html/backup"
+    mkdir -p "$same_dir" "$same_root/html/site_one"
+    make_wp_config "$same_root/html/site_one/wp-config.php"
+    got="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        basename="$same_dir"
+        lbl="$(default_wp_scan_dirs_label "$same_dir")"
+        scan_wp_configs_in_dirs ".., ../../html" 3 "$same_dir" >/dev/null
+        echo "LABEL=$lbl|COUNT=${#WP_SCAN_FOUND_CONFIGS[@]}"
+    )"
+    [ "$got" = "LABEL=..|COUNT=1" ] || { fail "Deduplizierung bei identischem .. und ../../html fehlgeschlagen: '$got'"; return 1; }
+
+    # 4. Fehlendes ../../html erzeugt keinen Fehler und durchsucht .. normal
+    local nohtml_root="$TEST_TMP/scan_no_html"
+    local nohtml_dir="$nohtml_root/scripts/backup"
+    mkdir -p "$nohtml_dir" "$nohtml_root/scripts/only_parent"
+    make_wp_config "$nohtml_root/scripts/only_parent/wp-config.php"
+    got="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        basename="$nohtml_dir"
+        lbl="$(default_wp_scan_dirs_label "$nohtml_dir")"
+        scan_wp_configs_in_dirs "$lbl" 3 "$nohtml_dir" >/dev/null
+        echo "RC=$?|LABEL=$lbl|COUNT=${#WP_SCAN_FOUND_CONFIGS[@]}"
+    )"
+    [ "$got" = "RC=0|LABEL=..|COUNT=1" ] || { fail "Scan ohne ../../html unerwartet: '$got'"; return 1; }
+
+    # 5. find_wp_config_in_path erkennt <basis>/html/wp-config.php direkt
+    local cand_dir="$TEST_TMP/scan_cand_html"
+    mkdir -p "$cand_dir/html"
+    make_wp_config "$cand_dir/html/wp-config.php"
+    got="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$dir/backup_full_db_files_zip.sh" --source-only >/dev/null 2>&1
+        find_wp_config_in_path "$cand_dir"
+    )"
+    [ "$got" = "$cand_dir/html/wp-config.php" ] || { fail "find_wp_config_in_path mit html/ fehlgeschlagen: '$got'"; return 1; }
+
+    # 6. update_wp.sh Syntax & gemeinsame Suchlogik prüfen
+    bash -n "$SCRIPT_DIR/update_wp.sh" || { fail "update_wp.sh hat Syntaxfehler"; return 1; }
+    got="$(
+        set +u
+        eval "$(sed -n '/^function resolve_dir_path()/,/^function suggest_project_name_from_wp()/p' "$SCRIPT_DIR/update_wp.sh" | sed '$d')"
+        basename="$dir"
+        lbl="$(default_wp_scan_dirs_label "$dir")"
+        scan_wp_configs_in_dirs "$lbl" 3 "$dir" >/dev/null
+        echo "UPD_LABEL=$lbl|UPD_COUNT=${#WP_SCAN_FOUND_CONFIGS[@]}"
+    )"
+    [ "$got" = "UPD_LABEL=.., ../../html|UPD_COUNT=1" ] || { fail "update_wp.sh Scan-Logik unerwartet: '$got'"; return 1; }
+}
+
 # ===========================================================================
 # Ausführung
 
@@ -2402,6 +2494,7 @@ run_test "wp-config.php mit PHP-CLI auslesen" t_wp_config_mit_php
 run_test "wp-config.php, wenn 'php' die CGI-Variante ist (Strato)" t_wp_config_mit_cgi_php
 run_test "Erkennung eines nutzbaren PHP-CLI, BACKUP_PHP_BIN" t_php_cli_erkennung
 run_test "Hinweis, wenn Werte nicht in der Datei stehen (getenv, require)" t_wp_config_nicht_lesbare_werte
+run_test "WordPress-Suche durchsucht auch ../../html/ ohne Duplikate" t_wp_scan_inkl_html
 
 echo
 echo "--- Falscher Erfolg und Datenverlust ---"

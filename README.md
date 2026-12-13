@@ -21,7 +21,7 @@ Die Einrichtung auf einem neuen Shared-Hosting-Account oder Server erfolgt in dr
    ```bash
    ./backup_full_db_files_zip.sh --scan-wp
    ```
-   *Durchsucht den übergeordneten Ordner nach WordPress-Installationen, liest Datenbank-Zugangsdaten aus `wp-config.php` aus, schlägt Projektnamen vor und legt `.env.<projekt>` (chmod 600) an.*
+   *Durchsucht den übergeordneten Ordner (`..`) sowie – falls vorhanden – `../../html/` nach WordPress-Installationen, liest Datenbank-Zugangsdaten aus `wp-config.php` aus, schlägt Projektnamen vor und legt `.env.<projekt>` (chmod 600) an.*
 
 3. **Update-Verwaltung, Gotenberg & WP-CLI initialisieren**
    ```bash
@@ -50,7 +50,7 @@ Fertig! Danach können Backups und Updates jederzeit interaktiv per Menü oder a
 - **ein Skript für beliebig viele Projekte**: jedes Projekt (z.B. jede Website) bekommt seine
   eigene Konfigurationsdatei, es muss keine eigene Skript-Kopie pro Projekt angelegt werden
 - **automatische WordPress-Erkennung & Konfigurations-Import**:
-  - durchsucht Verzeichnisse (z.B. `..` oder Unterordner) automatisch nach WordPress-Installationen
+  - durchsucht Verzeichnisse (standardmäßig `..` sowie – falls vorhanden – `../../html/`, alternativ beliebige bzw. mehrere kommagetrennte Ordner und Unterordner) automatisch nach WordPress-Installationen
   - liest Datenbankzugangsdaten (DB_NAME, DB_USER, DB_PASSWORD, DB_HOST) direkt aus der `wp-config.php` aus
   - nutzt dafür ein echtes PHP-CLI, das automatisch gesucht wird (auch unter Hoster-Pfaden wie `/opt/RZphp83/bin/php-cli` bei Strato, wo `php` selbst die CGI-Variante ist); ohne PHP-CLI greift ein `sed`-Ersatzweg. Vorgabe per `BACKUP_PHP_BIN=/pfad/zu/php`, Abschalten per `BACKUP_PHP_BIN=none`
   - schlägt Projektnamen / Basisdateinamen anhand von Domain (`WP_HOME`/`WP_SITEURL`) oder Ordnernamen vor
@@ -225,11 +225,11 @@ lauffähig.
 Das Skript kann selbstständig WordPress-Installationen suchen und vollständig einrichten:
 
 ```
-./backup_full_db_files_zip.sh --scan-wp              # sucht im übergeordneten Ordner (..)
-./backup_full_db_files_zip.sh --scan-wp=/var/www     # sucht in einem spezifischen Ordner
+./backup_full_db_files_zip.sh --scan-wp              # sucht in .. sowie in ../../html/ (falls vorhanden)
+./backup_full_db_files_zip.sh --scan-wp=/var/www     # sucht in einem spezifischen Ordner (mehrere kommagetrennt möglich)
 ```
 
-- **Pfad-Erkennung:** Unterstützt relative Pfadangaben (z.B. `..`, `.`, `../sites`) relativ zum Skript-Verzeichnis sowie absolute Pfade.
+- **Pfad-Erkennung:** Unterstützt relative Pfadangaben (z.B. `..`, `../../html`, `.`, `../sites`), mehrere kommagetrennte Suchordner sowie absolute Pfade.
 - **Automatisches Auslesen:** `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST` und Tabellen-Präfixe werden direkt und sicher aus `wp-config.php` ausgelesen.
 - **Intelligente Vorschläge:** Aus `WP_HOME`, `WP_SITEURL` oder dem Ordnernamen wird automatisch ein passender Projektname vorgeschlagen.
 - **Ausschlussmuster:** Typische WordPress-Cache- und Backup-Verzeichnisse (z.B. `*/wp-content/cache/*`, `*/wp-content/uploads/backwpup*/*`, `*/wp-content/updraft/*`, `*/wp-content/backups-dup-lite/*`, `*/wp-content/backups-dup-pro/*`, `*/wp-content/wpvividbackups/*`, `*/wp-content/ai1wm-backups/*`, etc.) werden auf Wunsch direkt als Ausschluss hinterlegt.

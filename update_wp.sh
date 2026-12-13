@@ -558,6 +558,7 @@ function find_wp_config_in_path() {
 
     local candidates=(
         "$base_dir/wp-config.php"
+        "$base_dir/html/wp-config.php"
         "$base_dir/public_html/wp-config.php"
         "$base_dir/htdocs/wp-config.php"
         "$base_dir/httpdocs/wp-config.php"
@@ -589,6 +590,98 @@ function find_wp_config_in_path() {
     return 1
 }
 
+# Ermittelt die Standard-Suchordner für die WordPress-Erkennung (immer '..', sowie '../../html', falls vorhanden)
+function default_wp_scan_dirs_label() {
+    local base_ref="${1:-$basename}"
+    local parent_dir html_dir parent_canon html_canon
+    parent_dir="$(resolve_dir_path ".." "$base_ref")"
+    html_dir="$(resolve_dir_path "../../html" "$base_ref")"
+    if [ -d "$html_dir" ]; then
+        parent_canon="$(cd "$parent_dir" 2>/dev/null && pwd -P || echo "$parent_dir")"
+        html_canon="$(cd "$html_dir" 2>/dev/null && pwd -P || echo "$html_dir")"
+        if [ "$html_canon" != "$parent_canon" ]; then
+            echo ".., ../../html"
+            return 0
+        fi
+    fi
+    echo ".."
+}
+
+# Löst eine kommagetrennte Liste von Suchordnern auf, prüft Existenz und sammelt eindeutige wp-config.php-Pfade
+# Rückgabe über globale Arrays: WP_SCAN_RESOLVED_DIRS, WP_SCAN_FOUND_CONFIGS
+function scan_wp_configs_in_dirs() {
+    local scan_spec="$1"
+    local max_depth="${2:-3}"
+    local base_ref="${3:-$basename}"
+    WP_SCAN_RESOLVED_DIRS=()
+    WP_SCAN_FOUND_CONFIGS=()
+
+    local seen_scan_canons=()
+    local seen_cfg_canons=()
+    local tmp_entry=""
+    while IFS= read -r tmp_entry; do
+        tmp_entry="${tmp_entry#"${tmp_entry%%[![:space:]]*}"}"
+        tmp_entry="${tmp_entry%"${tmp_entry##*[![:space:]]}"}"
+        [ -n "$tmp_entry" ] || continue
+
+        local resolved_dir=""
+        resolved_dir="$(resolve_dir_path "$tmp_entry" "$base_ref")"
+        if [ -z "$resolved_dir" ] || [ ! -d "$resolved_dir" ]; then
+            echo "Fehler: Ordner '$tmp_entry' existiert nicht oder ist kein Verzeichnis." >&2
+            return 1
+        fi
+
+        local canon_dir=""
+        canon_dir="$(cd "$resolved_dir" 2>/dev/null && pwd -P || echo "$resolved_dir")"
+        local already_seen=0
+        local sc=""
+        for sc in ${seen_scan_canons[@]+"${seen_scan_canons[@]}"}; do
+            if [ "$sc" = "$canon_dir" ]; then
+                already_seen=1
+                break
+            fi
+        done
+        if [ "$already_seen" -eq 0 ]; then
+            seen_scan_canons+=("$canon_dir")
+            WP_SCAN_RESOLVED_DIRS+=("$resolved_dir")
+        fi
+    done <<< "$(printf '%s\n' "$scan_spec" | tr ',' '\n')"
+
+    if [ "${#WP_SCAN_RESOLVED_DIRS[@]}" -eq 0 ]; then
+        echo "Fehler: Kein gültiger Suchordner angegeben." >&2
+        return 1
+    fi
+
+    local scan_dir_item=""
+    for scan_dir_item in "${WP_SCAN_RESOLVED_DIRS[@]}"; do
+        echo "Durchsuche '$scan_dir_item' nach WordPress-Installationen (wp-config.php) ..."
+        local scan_output=""
+        scan_output="$(scan_wp_configs_portable "$scan_dir_item" "$max_depth")"
+        if [ -n "$scan_output" ]; then
+            local cfg=""
+            while IFS= read -r cfg; do
+                [ -n "$cfg" ] || continue
+                local cfg_dir_canon="" cfg_canon=""
+                cfg_dir_canon="$(cd "$(dirname "$cfg")" 2>/dev/null && pwd -P || dirname "$cfg")"
+                cfg_canon="$cfg_dir_canon/$(basename "$cfg")"
+                local cfg_seen=0
+                local existing_c=""
+                for existing_c in ${seen_cfg_canons[@]+"${seen_cfg_canons[@]}"}; do
+                    if [ "$existing_c" = "$cfg_canon" ]; then
+                        cfg_seen=1
+                        break
+                    fi
+                done
+                if [ "$cfg_seen" -eq 0 ]; then
+                    seen_cfg_canons+=("$cfg_canon")
+                    WP_SCAN_FOUND_CONFIGS+=("$cfg")
+                fi
+            done <<< "$scan_output"
+        fi
+    done
+    return 0
+}
+
 # Erstellt einen sauberen Namensvorschlag für das Projekt anhand URL / Blogname / Ordnername
 function suggest_project_name_from_wp() {
     local wp_dir="$1"
@@ -604,7 +697,7 @@ function suggest_project_name_from_wp() {
 
     if [ -z "$raw_name" ]; then
         raw_name="$(basename "$(cd "$wp_dir" 2>/dev/null && pwd)")"
-        if [ "$raw_name" == "htdocs" ] || [ "$raw_name" == "public_html" ] || [ "$raw_name" == "web" ] || [ "$raw_name" == "wordpress" ] || [ "$raw_name" == "wp" ]; then
+        if [ "$raw_name" == "html" ] || [ "$raw_name" == "htdocs" ] || [ "$raw_name" == "public_html" ] || [ "$raw_name" == "httpdocs" ] || [ "$raw_name" == "web" ] || [ "$raw_name" == "www" ] || [ "$raw_name" == "wordpress" ] || [ "$raw_name" == "wp" ]; then
             local parent_dir
             parent_dir="$(basename "$(cd "$wp_dir/.." 2>/dev/null && pwd)")"
             [ -n "$parent_dir" ] && [ "$parent_dir" != "/" ] && raw_name="$parent_dir"
@@ -1083,23 +1176,13 @@ function run_setup_wizard() {
 
     if [ "${#available_projects[@]}" -eq 0 ]; then
         echo "Keine vorhandenen .env.<projekt>-Dateien gefunden."
-        read -rp "Suchordner für WordPress-Installationen (relativ oder absolut, 'manuell' zum Überspringen) [..]: " in_scan_dir
-        in_scan_dir="${in_scan_dir:-..}"
+        local default_scan_dir=""
+        default_scan_dir="$(default_wp_scan_dirs_label "$basename")"
+        read -rp "Suchordner für WordPress-Installationen (relativ oder absolut, mehrere kommagetrennt, 'manuell' zum Überspringen) [$default_scan_dir]: " in_scan_dir
+        in_scan_dir="${in_scan_dir:-$default_scan_dir}"
         if [ "$in_scan_dir" != "manuell" ] && [ "$in_scan_dir" != "-" ]; then
-            local resolved_scan_dir
-            resolved_scan_dir="$(resolve_dir_path "$in_scan_dir" "$basename")"
-            if [ -d "$resolved_scan_dir" ]; then
-                echo "Durchsuche '$resolved_scan_dir' nach WordPress-Installationen (wp-config.php) ..."
-                local found_configs=()
-                local scan_output=""
-                scan_output="$(scan_wp_configs_portable "$resolved_scan_dir" 3)"
-                if [ -n "$scan_output" ]; then
-                    while IFS= read -r cfg; do
-                        [ -n "$cfg" ] && found_configs+=("$cfg")
-                    done <<< "$scan_output"
-                fi
-
-                for cfg in "${found_configs[@]}"; do
+            if scan_wp_configs_in_dirs "$in_scan_dir" 3 "$basename"; then
+                for cfg in ${WP_SCAN_FOUND_CONFIGS[@]+"${WP_SCAN_FOUND_CONFIGS[@]}"}; do
                     local cur_site_dir cur_proj_name
                     cur_site_dir="$(dirname "$cfg")"
                     parse_wp_config_file "$cfg"

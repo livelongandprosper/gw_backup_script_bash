@@ -7,6 +7,19 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [3.1.1] - 2026-12-13
+
+### Geändert
+- **WordPress-Suche berücksichtigt zusätzlich `../../html/` (`backup_full_db_files_zip.sh` & `update_wp.sh`):**
+  - `--scan-wp`, die interaktive WordPress-Erkennung sowie der Einrichtungsassistent in `update_wp.sh` (bei fehlenden `.env.<projekt>`-Dateien) durchsuchen standardmäßig neben `..` auch `../../html/`, sofern dieser Ordner existiert und sich kanonisch von `..` unterscheidet.
+  - Suchordner lassen sich nun kommagetrennt angeben (z. B. `.., ../../html`); gefundene Verzeichnisse und `wp-config.php`-Treffer werden über kanonische Pfade dedupliziert, sodass keine doppelten Einträge entstehen.
+  - `find_wp_config_in_path()` prüft zusätzlich `<basis>/html/wp-config.php` direkt vor `public_html/`; `suggest_project_name_from_wp()` in `update_wp.sh` fällt bei Ordnernamen wie `html`, `httpdocs` oder `www` auf den übergeordneten Ordnernamen zurück.
+
+### Tests
+- `test_backup_suite.sh`: Neuer Test `t_wp_scan_inkl_html` für die gemeinsame WordPress-Suche in `..` und `../../html/`, die Deduplizierung identischer/überlappender Pfade, den Fall ohne `../../html/`, `--scan-wp` Ende-zu-Ende, `find_wp_config_in_path()` mit `html/` sowie `update_wp.sh`.
+
+---
+
 ## [3.1.0] - 2026-12-11
 
 ### Hinzugefügt

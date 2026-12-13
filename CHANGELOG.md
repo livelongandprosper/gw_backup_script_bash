@@ -7,6 +7,20 @@ und das Projekt folgt den Grundsätzen des [Semantic Versioning](https://semver.
 
 ---
 
+## [3.1.2] - 2026-12-13
+
+### Hinzugefügt
+- **Menschenlesbare Größe der Backup-Dateien am Backup-Ende (`backup_full_db_files_zip.sh`):**
+  - Am Ende des gesamten Backup-Vorgangs werden direkt zusammen mit der Gesamtdauer auch die menschenlesbare Gesamtgröße sowie alle erzeugten Backup-Dateien mit Typ und Einzelgröße (bei mehreren Projekten inklusive Projektname) angezeigt; defekte Dateien (`DEFEKT`) und nach Übertragung lokal gelöschte Dateien (`übertragen & lokal gelöscht`) werden entsprechend gekennzeichnet, defekte Dateien nicht zur gültigen Gesamtgröße gezählt.
+  - Die Projekt-Logdatei (`log/<projekt>_*.log`) enthält am Ende jedes Projekts ebenfalls eine Zusammenfassung mit Projektdauer und menschenlesbaren Dateigrößen.
+  - Die einzeilige `--quiet`-Zusammenfassung ergänzt hinter der Dauer die Gesamtgröße und Dateianzahl (`Backup-Größe ...`).
+  - `status/<PROJEKT>.last.json` und `--json` enthalten zusätzlich `groesse_lesbar` je Datei sowie `gesamt_bytes` und `gesamt_groesse_lesbar` je Projekt.
+
+### Tests
+- `test_backup_suite.sh`: Neuer Test `t_abschluss_groesse_und_dauer` für Einzelprojekt, `--project=alle`, Logfile, `--quiet`, Status-JSON sowie den Umgang mit defekten Backup-Dateien.
+
+---
+
 ## [3.1.1] - 2026-12-13
 
 ### Geändert

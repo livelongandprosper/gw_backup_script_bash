@@ -78,10 +78,11 @@ Fertig! Danach können Backups und Updates jederzeit interaktiv per Menü oder a
   - Bei zwei Übertragungszielen (rsync und SFTP) gilt die Übertragung nur als gelungen, wenn beide gelungen sind. Nach einer gescheiterten Übertragung wird auf dem Zielserver nichts gelöscht.
   - Der Mindestbestand (`KEEP_MIN_SETS`) gilt getrennt für Sätze mit Datenbank und Sätze mit Datei-Archiv. Dateien mit 0 Bytes zählen nicht als Backup.
 - **Maschinenlesbarer Status & CLI-JSON**:
-  - nach jedem Lauf wird `status/<PROJEKT>.last.json` geschrieben
+  - nach jedem Lauf wird `status/<PROJEKT>.last.json` geschrieben (inkl. Dateipfaden, Byte- und menschenlesbaren Größen `groesse_lesbar`, `gesamt_bytes` und `gesamt_groesse_lesbar`)
   - `hinweise` listet, was fehlt, aber Status und Exit-Code nicht ändert: Fehlt dem Datenbankbenutzer das Recht EVENT, wird ohne Events gesichert und das hier vermerkt (viele Hoster vergeben das Recht nicht; als Warnung stünde jeder Lauf dort dauerhaft auf Gelb)
   - `--json` gibt den Status als reines JSON auf `stdout` aus (restliche Ausgaben auf `stderr`)
-- **Optionaler Quiet-Modus**: `--quiet` / `-q` gibt nur Fehler und eine einzeilige Zusammenfassung aus
+- **Optionaler Quiet-Modus**: `--quiet` / `-q` gibt nur Fehler und eine einzeilige Zusammenfassung (inkl. Dauer und Backup-Größe) aus
+- Am Ende jedes Backup-Laufs werden neben der Gesamtdauer auch die menschenlesbare Gesamtgröße und die Größen der einzelnen erzeugten Backup-Dateien angezeigt (und im Projekt-Log festgehalten)
 - pro Lauf frei wählbar: alle Projekte oder nur ein bestimmtes, und alles/nur Datenbank(en)/nur Dateien
 - Backup-Dateien werden in ein Projekt-Verzeichnis gespeichert
 - Speichern der Backup-Dateien via sftp oder rsync möglich

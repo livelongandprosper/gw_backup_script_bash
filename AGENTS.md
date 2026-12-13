@@ -49,6 +49,7 @@ Dieses Dokument beschreibt die verbindlichen Konventionen, technischen Standards
 - **PHP-Aufrufe:** Im Backup-Skript PHP nie direkt als `php` aufrufen, sondern über `php_cli` (bzw. vorher `find_php_cli` prüfen). Auf manchen Hostern ist `php` die CGI-Variante ohne `-r`. Ausgaben von PHP nur akzeptieren, wenn sie eine erwartete Kennung enthalten.
 - **Versionen & Veröffentlichung:**
   - `SCRIPT_VERSION` in `backup_full_db_files_zip.sh` ist die maßgebliche Versionsnummer und muss dem Git-Tag entsprechen (`v` + `SCRIPT_VERSION`). Das Self-Update installiert nur Tags und lehnt Dateien ab, deren `SCRIPT_VERSION` nicht zum Tag passt.
+  - Bei jeder neuen Version (`SCRIPT_VERSION` erhöht und `CHANGELOG.md` aktualisiert) müssen – sobald alle Prüfungen und beide Testsuiten grün sind – die Änderungen committet und für die neue Versionsnummer ein annotierter Git-Tag (`git tag -a "v<SCRIPT_VERSION>" -m "Version <SCRIPT_VERSION>"`) auf diesen Commit gesetzt werden.
   - Ein Tag wird erst gesetzt, wenn beide Testsuiten grün sind. Veröffentlichte Tags werden nie verschoben oder neu gesetzt.
   - Das Self-Update darf nie automatisch (Cronjob) laufen und nie den Stand von `main` installieren.
 - **Geheimnisse schützen:** Passwörter, API-Tokens oder Basic-Auth-Daten niemals als sichtbare CLI-Argumente übergeben (z. B. `curl -K -` über `stdin` nutzen).

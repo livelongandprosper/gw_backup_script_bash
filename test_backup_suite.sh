@@ -1323,6 +1323,69 @@ EOF
     return 0
 }
 
+t_abschluss_groesse_und_dauer() {
+    need_php || return $?
+    local dir
+    dir="$(new_workdir abschluss_groesse)"
+    make_site "$dir/site_a"
+    make_site "$dir/site_b"
+    # Eine etwas größere Datei (> 2 KB), damit Formatierung in KB/MB greift
+    dd if=/dev/zero bs=1024 count=8 2>/dev/null | tr '\0' 'A' > "$dir/site_a/daten.txt"
+    cat <<EOF | write_env "$dir" "alpha"
+DB_COUNT='0'
+SOURCE_FILES_DIR='$dir/site_a'
+EOF
+    cat <<EOF | write_env "$dir" "beta"
+DB_COUNT='0'
+SOURCE_FILES_DIR='$dir/site_b'
+EOF
+
+    # 1. Einzelprojekt: Dauer + menschenlesbare Einzel- und Gesamtgröße auf Konsole, im Log und im Status-JSON
+    local out rc=0
+    out="$(run_script "$dir" --project=alpha --scope=dateien 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || { printf '%s\n' "$out" | tail -n 10; fail "Einzelprojekt-Backup endete mit $rc"; return 1; }
+    [[ "$out" == *"Dauer des gesamten Backup-Vorgangs:"*" Sekunden"* ]] || { fail "Dauer fehlt in Abschlussausgabe"; return 1; }
+    [[ "$out" == *"Größe der Backup-Dateien:"*"(1 Datei(en))"* ]] || { printf '%s\n' "$out" | tail -n 10; fail "Gesamtgröße fehlt in Abschlussausgabe"; return 1; }
+    [[ "$out" == *"alpha_"*"_files.zip:"*" (Dateien)"* ]] || { printf '%s\n' "$out" | tail -n 10; fail "Einzeldatei mit menschenlesbarer Größe fehlt in Abschlussausgabe"; return 1; }
+    grep -q "Zusammenfassung für Projekt 'alpha':" "$dir"/log/alpha_*.log || { fail "Projekt-Zusammenfassung fehlt im Logfile"; return 1; }
+    grep -q "Backup-Dateien: " "$dir"/log/alpha_*.log || { fail "Backup-Größe fehlt im Logfile"; return 1; }
+    [ -n "$(json_get "$dir/status/alpha.last.json" '$j["dateien"][0]["groesse_lesbar"]')" ] || { fail "groesse_lesbar fehlt im Status-JSON"; return 1; }
+    [ "$(json_get "$dir/status/alpha.last.json" '($j["gesamt_bytes"] ?? 0) > 0')" = "true" ] || { fail "gesamt_bytes fehlt oder 0 im Status-JSON"; return 1; }
+    [ -n "$(json_get "$dir/status/alpha.last.json" '$j["gesamt_groesse_lesbar"]')" ] || { fail "gesamt_groesse_lesbar fehlt im Status-JSON"; return 1; }
+
+    # 2. Mehrere Projekte (--project=alle): zeigt beide Projekte und Gesamtzahl Dateien
+    sleep 1
+    rc=0
+    out="$(run_script "$dir" --project=alle --scope=dateien 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || { printf '%s\n' "$out" | tail -n 10; fail "--project=alle endete mit $rc"; return 1; }
+    [[ "$out" == *"Größe der Backup-Dateien:"*"(2 Datei(en))"* ]] || { printf '%s\n' "$out" | tail -n 10; fail "Gesamtgröße über alle Projekte falsch"; return 1; }
+    [[ "$out" == *"[alpha] alpha_"*"_files.zip:"* ]] || { printf '%s\n' "$out" | tail -n 10; fail "Projektzuordnung [alpha] fehlt in Gesamtausgabe"; return 1; }
+    [[ "$out" == *"[beta] beta_"*"_files.zip:"* ]] || { printf '%s\n' "$out" | tail -n 10; fail "Projektzuordnung [beta] fehlt in Gesamtausgabe"; return 1; }
+
+    # 3. --quiet enthält einzeilig Dauer und Backup-Größe
+    sleep 1
+    rc=0
+    out="$(run_script "$dir" --project=alle --scope=dateien --quiet 2>/dev/null)" || rc=$?
+    [ "$rc" -eq 0 ] || { fail "--quiet Lauf endete mit $rc"; return 1; }
+    [ "$(printf '%s\n' "$out" | grep -c .)" = "1" ] || { fail "--quiet gibt nicht genau eine Zeile aus"; return 1; }
+    [[ "$out" == *"Dauer "*" s, Backup-Größe "*"(2 Datei(en))"* ]] || { printf '%s\n' "$out"; fail "--quiet Ausgabe enthält nicht Dauer + Backup-Größe"; return 1; }
+
+    # 4. Defekte Datei wird als DEFEKT markiert und nicht zur gültigen Gesamtgröße addiert
+    mkdir -p "$dir/fakebin"
+    cat > "$dir/fakebin/zip" <<'EOF'
+#!/bin/bash
+for a in "$@"; do case "$a" in *.zip) echo "kaputt" > "$a"; exit 0 ;; esac; done
+exit 0
+EOF
+    chmod +x "$dir/fakebin/zip"
+    rc=0
+    out="$( cd "$dir" && PATH="$dir/fakebin:$PATH" bash ./backup_full_db_files_zip.sh --project=alpha --scope=dateien < /dev/null 2>&1 )" || rc=$?
+    [ "$rc" -eq 2 ] || { fail "Defektes ZIP endete mit $rc statt 2"; return 1; }
+    [[ "$out" == *"Größe der Backup-Dateien: 0 B (0 gültige Datei(en), 1 defekt)"* ]] || { printf '%s\n' "$out" | tail -n 10; fail "Defekte Datei falsch in Gesamtgröße gezählt"; return 1; }
+    [[ "$out" == *".defekt:"*"DEFEKT"* ]] || { printf '%s\n' "$out" | tail -n 10; fail "DEFEKT-Kennzeichnung fehlt in Dateiliste"; return 1; }
+    return 0
+}
+
 t_nicht_interaktiv_unbekanntes_projekt() {
     local dir
     dir="$(new_workdir unbekannt)"
@@ -2466,6 +2529,7 @@ run_test "--json liefert reines JSON, --quiet eine Zeile" t_json_und_quiet
 run_test "Sperre gegen parallele Läufe, verwaiste Sperre" t_sperre_gegen_parallele_laeufe
 run_test "Sperre wird bei Abbruch (SIGTERM) entfernt" t_sperre_wird_bei_abbruch_entfernt
 run_test "Datei mit fehlgeschlagener Prüfung wird .defekt" t_defekte_datei_wird_markiert
+run_test "Abschlussausgabe zeigt Dauer und menschenlesbare Backup-Größen" t_abschluss_groesse_und_dauer
 run_test "Unbekanntes Projekt im Cron-Modus: Exit-Code 2, kein Assistent" t_nicht_interaktiv_unbekanntes_projekt
 
 echo "--- Teil E: Übertragung ---"

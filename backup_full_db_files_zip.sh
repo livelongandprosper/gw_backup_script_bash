@@ -28,7 +28,7 @@ before=$(date +%s)
 
 # Versionsnummer dieses Skripts (Semantic Versioning). Sie muss dem Git-Tag der Veröffentlichung entsprechen
 # (z. B. Tag v2.4.1 <-> SCRIPT_VERSION='2.4.1'); das Self-Update prüft genau diese Zeile.
-SCRIPT_VERSION='3.1.1'
+SCRIPT_VERSION='3.1.2'
 
 ###
 # BackupScript zum Backup von Websites
@@ -6818,6 +6818,11 @@ function run_backup_for_project() {
     ensure_webroot_protection "$status_dir" "deny_all"
     local status_file="$status_dir/${projekt_basis_dateiname}.last.json"
 
+    local project_valid_bytes=0
+    local project_valid_files=0
+    local project_defect_files=0
+    local project_summary_lines=()
+
     local dateien_json="["
     local df_first=1
     local df_i
@@ -6832,13 +6837,46 @@ function run_backup_for_project() {
         local f_dbname="${created_files_dbnames[$df_i]}"
         local f_bytes="${created_files_bytes[$df_i]}"
         local f_geprueft="${created_files_verified[$df_i]}"
+        [[ "$f_bytes" =~ ^[0-9]+$ ]] || f_bytes=0
+        local f_human
+        f_human="$(format_bytes_human "$f_bytes")"
+        local f_name
+        f_name="$(basename "$f_path")"
+        local f_typ_label="$f_typ"
+        if [ "$f_typ" == "db" ] && [ -n "$f_dbname" ]; then
+            f_typ_label="Datenbank: $f_dbname"
+        elif [ "$f_typ" == "files" ]; then
+            f_typ_label="Dateien"
+        fi
+        local f_status_note=""
+        if [ "$f_geprueft" != "true" ]; then
+            f_status_note=", DEFEKT"
+            project_defect_files=$((project_defect_files + 1))
+        else
+            project_valid_bytes=$((project_valid_bytes + f_bytes))
+            project_valid_files=$((project_valid_files + 1))
+            if [ "$local_deleted" == "true" ]; then
+                f_status_note=", übertragen & lokal gelöscht"
+            fi
+        fi
+        local summary_item="${f_name}: ${f_human} (${f_typ_label}${f_status_note})"
+        project_summary_lines+=("$summary_item")
+        all_backup_summary_projects+=("$project_name")
+        all_backup_summary_items+=("$summary_item")
 
         local db_name_val="null"
         [ -n "$f_dbname" ] && db_name_val="\"$(json_escape "$f_dbname")\""
 
-        dateien_json+="{\"pfad\": \"$(json_escape "$f_path")\", \"typ\": \"$f_typ\", \"db_name\": $db_name_val, \"bytes\": $f_bytes, \"geprueft\": $f_geprueft}"
+        dateien_json+="{\"pfad\": \"$(json_escape "$f_path")\", \"typ\": \"$f_typ\", \"db_name\": $db_name_val, \"bytes\": $f_bytes, \"groesse_lesbar\": \"$(json_escape "$f_human")\", \"geprueft\": $f_geprueft}"
     done
     dateien_json+="]"
+
+    total_backup_valid_bytes=$(( ${total_backup_valid_bytes:-0} + project_valid_bytes ))
+    total_backup_valid_files=$(( ${total_backup_valid_files:-0} + project_valid_files ))
+    total_backup_defect_files=$(( ${total_backup_defect_files:-0} + project_defect_files ))
+
+    local project_valid_human
+    project_valid_human="$(format_bytes_human "$project_valid_bytes")"
 
     local warnungen_json
     warnungen_json="$(json_string_array ${project_warnings[@]+"${project_warnings[@]}"})"
@@ -6866,6 +6904,8 @@ function run_backup_for_project() {
   "status": "$project_status",
   "exitcode": $project_exitcode,
   "dateien": $dateien_json,
+  "gesamt_bytes": $project_valid_bytes,
+  "gesamt_groesse_lesbar": "$(json_escape "$project_valid_human")",
   "uebertragen": {
     "methode": $uebertragen_methode_val,
     "ok": $uebertragen_ok_val
@@ -6914,6 +6954,27 @@ EOF
     if [ -n "$healthcheck_url" ]; then
         send_healthcheck_ping "$healthcheck_url" "$project_exitcode" "$log_file_name"
     fi
+
+    # Zusammenfassung für dieses Projekt ins Log schreiben
+    {
+        echo "--------------------------------------------------"
+        echo "Zusammenfassung für Projekt '$project_name':"
+        echo "  Dauer: $project_duration_s Sekunden"
+        if [ "${#project_summary_lines[@]}" -gt 0 ]; then
+            if [ "$project_defect_files" -gt 0 ]; then
+                echo "  Backup-Dateien: $project_valid_human ($project_valid_files gültige Datei(en), $project_defect_files defekt)"
+            else
+                echo "  Backup-Dateien: $project_valid_human ($project_valid_files Datei(en))"
+            fi
+            local p_sum_item
+            for p_sum_item in "${project_summary_lines[@]}"; do
+                echo "    - $p_sum_item"
+            done
+        else
+            echo "  Backup-Dateien: keine (0 B)"
+        fi
+        echo "--------------------------------------------------"
+    } >> "$log_file_name"
 
     echo | tee -a "$log_file_name"
     release_project_lock "$projekt_basis_dateiname"
@@ -7742,6 +7803,11 @@ fi
 
 overall_exitcode=0
 all_project_json_results=()
+all_backup_summary_projects=()
+all_backup_summary_items=()
+total_backup_valid_bytes=0
+total_backup_valid_files=0
+total_backup_defect_files=0
 
 # Temporäre Dateien und Projekt-Sperren auch bei Abbruch (Strg+C, kill, Fehler) aufräumen
 trap cleanup_on_exit EXIT
@@ -7752,9 +7818,32 @@ for selected_env_file in "${selected_env_files[@]}"; do
     run_backup_for_project "$selected_env_file"
 done
 
-## Vergangene Zeit
+## Vergangene Zeit & Größe der erzeugten Backup-Dateien
 after=$(date +%s)
-echo "Dauer des gesamten Backup-Vorgangs: " $((after - before)) " Sekunden"
+total_duration_s=$((after - before))
+total_backup_valid_human="$(format_bytes_human "$total_backup_valid_bytes")"
+
+echo "=================================================="
+echo "Dauer des gesamten Backup-Vorgangs: $total_duration_s Sekunden"
+if [ "${#all_backup_summary_items[@]}" -gt 0 ]; then
+    if [ "$total_backup_defect_files" -gt 0 ]; then
+        echo "Größe der Backup-Dateien: $total_backup_valid_human ($total_backup_valid_files gültige Datei(en), $total_backup_defect_files defekt)"
+    else
+        echo "Größe der Backup-Dateien: $total_backup_valid_human ($total_backup_valid_files Datei(en))"
+    fi
+    multi_project_summary="false"
+    [ "${#selected_env_files[@]}" -gt 1 ] && multi_project_summary="true"
+    for ((sum_i=0; sum_i<${#all_backup_summary_items[@]}; sum_i++)); do
+        if [ "$multi_project_summary" = "true" ]; then
+            echo "  - [${all_backup_summary_projects[$sum_i]}] ${all_backup_summary_items[$sum_i]}"
+        else
+            echo "  - ${all_backup_summary_items[$sum_i]}"
+        fi
+    done
+else
+    echo "Größe der Backup-Dateien: 0 B (keine Backup-Dateien erzeugt)"
+fi
+echo "=================================================="
 echo
 
 # Falls --json angegeben wurde, geben wir das finale JSON auf stdout aus
@@ -7779,7 +7868,9 @@ fi
 
 # Bei --quiet eine einzeilige Zusammenfassung auf der ursprünglichen Standardausgabe ausgeben
 if [ "$cli_quiet" == "true" ] && [ "$cli_json" != "true" ]; then
-    echo "Backup beendet: ${#selected_env_files[@]} Projekt(e), Exit-Code $overall_exitcode (0=OK, 1=Warnung, 2=Fehler), Dauer $((after - before)) s" >&4
+    quiet_size_info="$total_backup_valid_human ($total_backup_valid_files Datei(en))"
+    [ "$total_backup_defect_files" -gt 0 ] && quiet_size_info="$total_backup_valid_human ($total_backup_valid_files gültig, $total_backup_defect_files defekt)"
+    echo "Backup beendet: ${#selected_env_files[@]} Projekt(e), Exit-Code $overall_exitcode (0=OK, 1=Warnung, 2=Fehler), Dauer $total_duration_s s, Backup-Größe $quiet_size_info" >&4
 fi
 
 exit "$overall_exitcode"
